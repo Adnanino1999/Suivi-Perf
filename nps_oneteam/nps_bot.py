@@ -625,6 +625,23 @@ class QualtricsDashboard:
                     });
                     return best;
                   }
+                  // 1) PRIORITE : ancrer sur le titre EXACTEMENT "NPS"
+                  //    (jamais "NPS - Cette annee", "Score NPS", "Groupes NPS").
+                  const titres=[...document.querySelectorAll('*')].filter(n =>
+                     !n.children.length && (n.textContent||'').trim()==='NPS');
+                  for (const tt of titres) {
+                    let c=tt;
+                    for (let i=0; i<8 && c; i++) {
+                      const t=c.textContent||'';
+                      if (/par rapport/i.test(t) && !/cette ann/i.test(t)) {
+                        const v=bigNumIn(c);
+                        if (v!==null) return { text:t, big:v };
+                      }
+                      c=c.parentElement;
+                    }
+                  }
+                  // 2) SECOURS : plus petite carte avec "par rapport" + "NPS"
+                  //    (hors "Cette annee").
                   let cards=[...document.querySelectorAll('div,section')]
                     .filter(el => {
                       const t=el.textContent||'';
@@ -633,7 +650,7 @@ class QualtricsDashboard:
                     .sort((a,b)=>a.textContent.length-b.textContent.length);
                   for (const c of cards) {
                     const t=c.textContent||'';
-                    if (/cette ann/i.test(t)) continue;      // skip "NPS - Cette annee"
+                    if (/cette ann/i.test(t)) continue;
                     if (!/NPS/.test(t)) continue;
                     return { text: t, big: bigNumIn(c) };
                   }
