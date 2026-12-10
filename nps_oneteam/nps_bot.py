@@ -619,14 +619,28 @@ class QualtricsDashboard:
             pass
 
     def _date_popover_open(self, timeout_ms: int = 1500) -> bool:
-        markers = ["Affichage des donn", "Plage de dates", "Retablir au",
-                   "Toute la periode", "Personnaliser le delai"]
+        """Popover Date ouvert ? Marqueur fiable = le bouton selecteur de
+        periode, present quelle que soit la periode choisie (contrairement aux
+        textes 'Affichage des donnees'/'Retablir au' qui n'apparaissent pas
+        pour 'Aujourd'hui')."""
+        sel_btns = ('button[aria-label^="Sélection de Date"]',
+                    'button[aria-label^="Selection de Date"]',
+                    ".date-filter button.btn-select",
+                    ".date-filter button")
+        text_markers = ["Affichage des donn", "Plage de dates", "Retablir au"]
         deadline = time.time() + timeout_ms / 1000.0
         while time.time() < deadline:
-            for lbl in markers:
+            for sel in sel_btns:
+                try:
+                    loc = self.page.locator(sel)
+                    if loc.count() > 0 and loc.first.is_visible(timeout=250):
+                        return True
+                except Exception:
+                    continue
+            for lbl in text_markers:
                 try:
                     if self.page.get_by_text(lbl, exact=False).first.is_visible(
-                            timeout=300):
+                            timeout=200):
                         return True
                 except Exception:
                     continue
