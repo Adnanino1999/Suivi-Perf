@@ -383,6 +383,7 @@ class ScopeSnapshot:
     nps_global: float | None
     agents: list[AgentRow] = field(default_factory=list)
     comments: list[CommentRow] = field(default_factory=list)
+    nps_delta: float | None = None   # variation vs semaine precedente (+/-)
 
 
 # ===========================================================================
@@ -789,6 +790,57 @@ class QualtricsDashboard:
 
         log.warning("Jauge NPS : valeur introuvable.")
         return None
+
+    def read_nps_delta(self) -> float | None:
+        """Variation '+/-N par rapport a la semaine precedente' de la jauge NPS
+        principale (hors 'Cette annee')."""
+        try:
+            d = self.page.evaluate(
+                r"""() => {
+                  const cards=[...document.querySelectorAll('div,section')]
+                    .filter(el=>{
+                      const t=el.innerText||'';
+                      return /par rapport/i.test(t) && !/cette ann/i.test(t)
+                             && t.length<400;
+                    })
+                    .sort((a,b)=>a.innerText.length-b.innerText.length);
+                  if(!cards.length) return null;
+                  const t=cards[0].innerText||'';
+                  const m=t.match(/([+-]\s*\d+)\s*par\s*rapport/i);
+                  return m ? parseInt(m[1].replace(/\s/g,''),10) : null;
+                }""")
+            if isinstance(d, (int, float)) and -200 <= d <= 200:
+                return float(d)
+        except Exception as e:  # noqa: BLE001
+            log.debug("delta NPS: %s", e)
+        return None
+
+    def render_html_to_png(self, html: str, out_path: Path,
+                           selector: str = "#card", width: int = 1500,
+                           scale: int = 2) -> Path | None:
+        """Rend un HTML en PNG via un chromium headless (meme instance PW)."""
+        browser = None
+        try:
+            browser = self._pw.chromium.launch(headless=True,
+                                                args=["--no-sandbox"])
+            page = browser.new_page(viewport={"width": width, "height": 1000},
+                                    device_scale_factor=scale)
+            page.set_content(html, wait_until="networkidle")
+            page.wait_for_timeout(250)
+            try:
+                page.locator(selector).first.screenshot(path=str(out_path))
+            except Exception:
+                page.screenshot(path=str(out_path), full_page=True)
+            return out_path if out_path.exists() else None
+        except Exception as e:  # noqa: BLE001
+            log.warning("Rendu carte HTML echoue: %s", e)
+            return None
+        finally:
+            try:
+                if browser:
+                    browser.close()
+            except Exception:
+                pass
 
     @staticmethod
     def _gauge_from_delta(txt: str) -> float | None:
@@ -1658,12 +1710,13 @@ class QualtricsDashboard:
         # sinon le tableau collaborateur reste vide (agents=0).
         self.reveal_widgets()
         nps = self.read_global_nps()
+        delta = self.read_nps_delta()
         agents = self.read_agents()
         comments = self.read_comments() if with_comments else []
-        log.info("scope=%s periode=%s -> NPS=%s agents=%d commentaires=%d",
-                 scope, period_name, nps, len(agents), len(comments))
+        log.info("scope=%s periode=%s -> NPS=%s (delta=%s) agents=%d commentaires=%d",
+                 scope, period_name, nps, delta, len(agents), len(comments))
         return ScopeSnapshot(scope=scope, period=period_name, nps_global=nps,
-                             agents=agents, comments=comments)
+                             agents=agents, comments=comments, nps_delta=delta)
 
     # --- mode inspection (calibrage) --------------------------------------
     def inspect(self) -> None:
@@ -2306,6 +2359,304 @@ def _sheet_to_html(ws) -> str:
 
 
 # ===========================================================================
+#  CARTE STYLEE (HTML -> PNG) facon maquette dashboard
+# ===========================================================================
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
+_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+         ".svg": "image/svg+xml", ".webp": "image/webp", ".gif": "image/gif"}
+
+
+def _data_uri(filename: str) -> str:
+    p = ASSETS_DIR / filename
+    try:
+        if p.exists():
+            import base64
+            mime = _MIME.get(p.suffix.lower(), "image/png")
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            return f"data:{mime};base64,{b64}"
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+def _first_asset(*cands: str) -> str:
+    for c in cands:
+        u = _data_uri(c)
+        if u:
+            return u
+    return ""
+
+
+def _esc(s) -> str:
+    s = "" if s is None else str(s)
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _nps_pill_class(v: float | None) -> str:
+    if v is None:
+        return "pill pill-na"
+    if v >= 65:
+        return "pill pill-green"
+    if v >= 50:
+        return "pill pill-yellow"
+    return "pill pill-red"
+
+
+def _note_pill_class(note: str) -> str:
+    v = parse_number(note)
+    if v is None:
+        return "npill"
+    if v >= 9:
+        return "npill n-green"
+    if v >= 7:
+        return "npill n-yellow"
+    return "npill n-red"
+
+
+_CARD_CSS = """
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { background: #eef1f6; font-family: 'Segoe UI', Arial, sans-serif;
+       color: #1b2437; }
+#card { width: 1460px; background: #fff; border-radius: 22px; overflow: hidden;
+        box-shadow: 0 18px 50px rgba(20,30,60,.12); }
+.header { position: relative; display: flex; align-items: center;
+          gap: 26px; padding: 22px 30px; }
+.header::after { content:''; position:absolute; right:0; top:0; height:100%;
+   width:320px; background:linear-gradient(120deg,#8ec63f 0%,#5aa02a 100%); }
+.hwrap-photo { position:absolute; right:0; top:0; height:100%; width:320px;
+   object-fit:cover; z-index:0; }
+.hwrap-photo::after{content:'';}
+.logos { display:flex; align-items:center; gap:16px; z-index:2; }
+.logo-img { height:40px; }
+.fallback-foundever { font-weight:800; font-size:24px; color:#5b2be0;
+   letter-spacing:.3px; }
+.fallback-lm { display:inline-flex; align-items:center; gap:8px;
+   background:#fff; border:2px solid #7ab800; border-radius:8px;
+   padding:4px 10px; font-weight:800; color:#2b2b2b; }
+.fallback-lm .tri { width:0;height:0;border-left:10px solid transparent;
+   border-right:10px solid transparent;border-bottom:16px solid #7ab800; }
+.sep { width:1px; height:34px; background:#d8dce6; }
+.titlebox { z-index:2; }
+.titlebox h1 { font-size:26px; font-weight:800; color:#17223b; }
+.titlebox .meta { display:flex; align-items:center; gap:10px; margin-top:6px;
+   color:#6b7280; font-size:14px; }
+.titlebox .meta .date { color:#17223b; font-weight:600; }
+.chips { display:flex; gap:18px; margin-top:8px; font-size:14px;
+   color:#30405f; z-index:2; }
+.chips b { color:#17223b; }
+.grid { display:flex; gap:20px; padding:22px 26px 26px; }
+.col-left { flex:1; display:flex; flex-direction:column; gap:20px; min-width:0; }
+.col-right { width:300px; display:flex; flex-direction:column; gap:20px; }
+.section { display:flex; gap:16px; }
+.side { width:150px; flex:0 0 150px; }
+.side .ic { width:46px;height:46px;border-radius:12px;background:#efeafe;
+   display:flex;align-items:center;justify-content:center;font-size:22px;
+   color:#6c5ce7; margin-bottom:10px; }
+.side h3 { font-size:18px; color:#17223b; line-height:1.2; }
+.side p { font-size:12px; color:#9aa3b2; margin-top:8px; }
+.tablewrap { flex:1; min-width:0; }
+table { width:100%; border-collapse:separate; border-spacing:0 0;
+   font-size:13.5px; }
+thead th { background:#273a5b; color:#fff; font-weight:600; text-align:left;
+   padding:11px 12px; }
+thead th:first-child { border-top-left-radius:10px; }
+thead th:last-child { border-top-right-radius:10px; text-align:center; }
+tbody td { padding:9px 12px; border-bottom:1px solid #eef1f6; color:#2a3550; }
+tbody tr:nth-child(even) td { background:#f7f9fc; }
+.center { text-align:center; }
+.pill, .npill { display:inline-block; min-width:54px; text-align:center;
+   padding:5px 10px; border-radius:7px; font-weight:700; }
+.pill-green,.n-green { background:#c9edd4; color:#15803d; }
+.pill-yellow,.n-yellow { background:#fdeeb3; color:#8a6a08; }
+.pill-red,.n-red { background:#f9cccc; color:#b42318; }
+.pill-na { background:#eceff4; color:#8a93a5; }
+.npill { min-width:34px; }
+.agentname { font-weight:600; color:#1b2437; }
+.verb { color:#39445c; }
+.npsblock { background:#fff; border:1px solid #eef1f6; border-radius:18px;
+   padding:22px; box-shadow:0 10px 24px rgba(20,30,60,.06); position:relative; }
+.npsblock .check { position:absolute; right:18px; top:18px; width:30px;
+   height:30px; border-radius:50%; background:#2ecc71; color:#fff;
+   display:flex; align-items:center; justify-content:center; font-weight:800; }
+.npsblock .lbl { color:#6b7280; font-size:15px; margin-top:6px; }
+.npsblock .big { font-size:72px; font-weight:800; color:#17223b;
+   line-height:1; margin-top:4px; }
+.delta { margin-top:8px; font-weight:700; font-size:15px; }
+.delta.up { color:#15803d; }
+.delta.down { color:#b42318; }
+.spark { margin-top:14px; }
+.footer-logo { background:#fff; border:1px solid #eef1f6; border-radius:18px;
+   padding:22px; text-align:center; box-shadow:0 10px 24px rgba(20,30,60,.06); }
+.footer-logo .duo { display:flex; align-items:center; justify-content:center;
+   gap:14px; }
+.footer-logo .tag { margin-top:14px; font-size:15px; color:#30405f; }
+.footer-logo .tag b { color:#7ab800; }
+"""
+
+
+def _logo_foundever() -> str:
+    uri = _first_asset("foundever.png", "foundever.svg", "foundever.jpg")
+    if uri:
+        return f"<img class='logo-img' src='{uri}' alt='foundever'>"
+    return "<span class='fallback-foundever'>foundever<sup>™</sup></span>"
+
+
+def _logo_lm() -> str:
+    uri = _first_asset("leroy_merlin.png", "leroymerlin.png",
+                        "leroy_merlin.svg", "leroy_merlin.jpg")
+    if uri:
+        return f"<img class='logo-img' src='{uri}' alt='Leroy Merlin'>"
+    return ("<span class='fallback-lm'><span class='tri'></span>"
+            "LEROY MERLIN</span>")
+
+
+def _spark_svg() -> str:
+    # Mini courbe decorative facon tendance a la hausse.
+    return ("<svg class='spark' width='250' height='56' viewBox='0 0 250 56'>"
+            "<polyline fill='none' stroke='#2ecc71' stroke-width='3' "
+            "points='2,46 40,40 78,44 116,30 154,34 192,18 240,10'/>"
+            "<circle cx='240' cy='10' r='5' fill='#2ecc71'/></svg>")
+
+
+def _agent_rows_html(snap: ScopeSnapshot) -> str:
+    rows = []
+    for a in snap.agents:
+        nom = _esc(DIRECTORY.name(a.ldap))
+        wave = _esc(DIRECTORY.wave(a.ldap))
+        rows.append(
+            "<tr>"
+            f"<td class='agentname'>{nom}</td>"
+            f"<td class='center'>{wave}</td>"
+            f"<td class='center'><span class='{_nps_pill_class(a.score_nps)}'>"
+            f"{_fmt(a.score_nps)}</span></td>"
+            f"<td class='center'>{_num(a.csat)}</td>"
+            f"<td class='center'>{_num(a.csat_agent)}</td>"
+            f"<td class='center'>{_pct(a.taux_resolution)}</td>"
+            f"<td class='center'>{_num(a.nb_participations)}</td>"
+            "</tr>")
+    if not rows:
+        rows.append("<tr><td colspan='7' class='center' "
+                    "style='color:#9aa3b2;padding:18px'>Aucun agent</td></tr>")
+    return "".join(rows)
+
+
+def _comment_rows_html(snap: ScopeSnapshot) -> str:
+    rows = []
+    for c in snap.comments:
+        rows.append(
+            "<tr>"
+            f"<td class='center'><span class='{_note_pill_class(c.note)}'>"
+            f"{_esc(c.note)}</span></td>"
+            f"<td class='agentname'>{_esc(c.agent_nom)}</td>"
+            f"<td>{_esc(c.magasin)}</td>"
+            f"<td>{_esc(c.region)}</td>"
+            f"<td style='color:#e08a1e'>{_esc(c.anciennete)}</td>"
+            f"<td class='verb'>{_esc(c.texte)}</td>"
+            "</tr>")
+    if not rows:
+        rows.append("<tr><td colspan='6' class='center' "
+                    "style='color:#9aa3b2;padding:18px'>Aucun commentaire</td></tr>")
+    return "".join(rows)
+
+
+def build_hourly_card_html(snap: ScopeSnapshot, when: dt.datetime) -> str:
+    photo = _first_asset("warehouse.jpg", "warehouse.png", "warehouse.webp",
+                         "banner.jpg", "banner.png")
+    photo_html = (f"<img class='hwrap-photo' src='{photo}'>" if photo else "")
+    lm2 = _logo_lm()
+
+    delta_html = ""
+    if snap.nps_delta is not None:
+        up = snap.nps_delta >= 0
+        arrow = "▲" if up else "▼"
+        sign = "+" if snap.nps_delta > 0 else ""
+        delta_html = (f"<div class='delta {'up' if up else 'down'}'>"
+                      f"{arrow} {sign}{int(snap.nps_delta)} pts</div>")
+
+    nagents = len(snap.agents)
+    ncom = len(snap.comments)
+
+    body = f"""
+<div id="card">
+  <div class="header">
+    {photo_html}
+    <div class="logos">
+      {_logo_foundever()}
+      <span class="sep"></span>
+      {lm2}
+    </div>
+    <div class="titlebox">
+      <h1>Mise à jour NPS</h1>
+      <div class="meta"><span class="date">🗓 {when:%d/%m/%Y %H:%M} (Rabat)</span></div>
+      <div class="chips">
+        <span>NPS GLOBAL (jour en cours) : <b>{_fmt(snap.nps_global)}</b></span>
+        <span>Agents : <b>{nagents}</b></span>
+        <span>Commentaires : <b>{ncom}</b></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="col-left">
+      <div class="section">
+        <div class="side">
+          <div class="ic">👤</div>
+          <h3>Performance<br>par agent</h3>
+        </div>
+        <div class="tablewrap">
+          <table>
+            <thead><tr>
+              <th>Agent (Nom Prénom)</th><th class="center">Vague</th>
+              <th class="center">Score NPS</th><th class="center">CSAT</th>
+              <th class="center">CSAT Agent</th><th class="center">Taux résolution</th>
+              <th class="center">Nb participations</th>
+            </tr></thead>
+            <tbody>{_agent_rows_html(snap)}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="side">
+          <div class="ic">💬</div>
+          <h3>Commentaires<br>clients ({ncom})</h3>
+          <p>Une vue détaillée des commentaires clients et de leur analyse.</p>
+        </div>
+        <div class="tablewrap">
+          <table>
+            <thead><tr>
+              <th class="center">Note</th><th>Agent</th><th>Magasin</th>
+              <th>Région</th><th>Quand</th><th>Commentaire</th>
+            </tr></thead>
+            <tbody>{_comment_rows_html(snap)}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-right">
+      <div class="npsblock">
+        <div class="check">✓</div>
+        <div class="lbl">NPS Global</div>
+        <div class="big">{_fmt(snap.nps_global)}</div>
+        {delta_html}
+        {_spark_svg()}
+      </div>
+      <div class="footer-logo">
+        <div class="duo">{_logo_foundever()}<span class="sep"></span>{lm2}</div>
+        <div class="tag">Ensemble, créons une meilleure<br>
+          <b>expérience client</b></div>
+      </div>
+    </div>
+  </div>
+</div>
+"""
+    return ("<!DOCTYPE html><html lang='fr'><head><meta charset='utf-8'>"
+            "<style>" + _CARD_CSS + "</style></head><body>" + body +
+            "</body></html>")
+
+
+# ===========================================================================
 #  ONETEAM : presse-papier + envoi
 # ===========================================================================
 def copy_image_to_clipboard(png_path: Path) -> bool:
@@ -2428,8 +2779,20 @@ def run_hourly_update(dash: QualtricsDashboard) -> None:
         saved_filter=CFG.saved_filter_global,
         with_comments=True,
     )
+    # Excel = source de donnees (archivage) ; la carte stylee = capture Oneteam.
     xlsx = build_hourly_workbook(snap, when)
-    images = export_xlsx_to_images(xlsx)
+    images: list[Path] = []
+    try:
+        html = build_hourly_card_html(snap, when)
+        out = Path(CFG.out_dir) / f"Carte_NPS_{when:%Y%m%d_%H%M}.png"
+        styled = dash.render_html_to_png(html, out)
+        if styled:
+            images = [Path(styled)]
+            log.info("Carte stylee generee : %s", styled)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Rendu carte stylee KO (%s) -> repli Excel.", e)
+    if not images:
+        images = export_xlsx_to_images(xlsx)
     caption = (f"MAJ NPS {when:%H:%M} | Global={_fmt(snap.nps_global)} "
                f"| {len(snap.agents)} agents | {len(snap.comments)} commentaires")
     send_to_oneteam(images, caption)

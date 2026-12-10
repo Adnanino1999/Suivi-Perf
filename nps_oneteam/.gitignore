@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 agents.csv
 reports/
+assets/*
+!assets/README.txt
