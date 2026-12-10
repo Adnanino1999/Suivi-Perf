@@ -142,7 +142,8 @@ class Config:
     poll_seconds: int = 20         # frequence de verification de l'horloge
 
     # --- Sorties -----------------------------------------------------------
-    out_dir: str = str(Path.home() / "NPS_Oneteam_Reports")
+    # Dossier "reports" cree a cote du script (facile a retrouver).
+    out_dir: str = str(Path(__file__).resolve().parent / "reports")
 
     # --- Oneteam (envoi) ---------------------------------------------------
     # Mettre a True pour tenter l'envoi auto dans Oneteam (focus fenetre +
