@@ -603,28 +603,34 @@ class QualtricsDashboard:
     def read_global_nps(self) -> float | None:
         """Lit le nombre central de la jauge 'NPS' (titre 'NPS' exact)."""
         txt = ""
-        # 1) Titre de la jauge : "NPS" seul ou "NPS 192" (badge), mais PAS
+        # 1) Titre de la jauge : "NPS" seul ou "NPS 163" (badge), mais PAS
         #    "Score NPS", "Groupes NPS", "NPS - Cette annee", etc.
+        #    On remonte les ancetres et on garde le PLUS GRAND bloc ne contenant
+        #    qu'un seul "NPS" (= la carte jauge, sans les widgets voisins).
         try:
             title = self.page.get_by_text(
-                re.compile(r"^\s*NPS\s*\d*\s*$"), exact=False).first
+                re.compile(r"^\s*NPS\s*\d*\s*$")).first
             if title.count() > 0:
                 try:
                     title.scroll_into_view_if_needed(timeout=3000)
                 except Exception:
                     pass
-                for xp in ["xpath=ancestor::div[4]", "xpath=ancestor::div[3]",
-                           "xpath=ancestor::div[2]"]:
+                best = ""
+                for lvl in range(1, 10):
                     try:
-                        cont = title.locator(xp).first
+                        cont = title.locator(f"xpath=ancestor::*[{lvl}]").first
                         t = cont.evaluate("el => el.textContent || ''")
-                        if t and fold(t).count("nps") <= 3:  # evite d'englober toute la page
-                            txt = t
-                            break
                     except Exception:
                         continue
+                    if not t:
+                        continue
+                    if fold(t).count("nps") == 1:
+                        best = t            # encore limite a la seule jauge
+                    elif best:
+                        break               # l'ancetre englobe d'autres widgets
+                txt = best
         except Exception as e:  # noqa: BLE001
-            log.debug("titre NPS exact: %s", e)
+            log.debug("titre NPS jauge: %s", e)
         # 2) Secours : conteneur generique.
         if not txt:
             try:
@@ -887,21 +893,50 @@ class QualtricsDashboard:
             log.warning("Lecture agents : aucune donnee.")
         return agents
 
+    def _agents_table(self):
+        """Trouve LE bon <table> agents parmi tous ceux de la page (par entetes).
+
+        Table collaborateur : en-tetes "Embedded Data - ldap", "Score NPS", ...
+        (a distinguer de la table "Indicateurs cles par site" -> "Site AGENT").
+        """
+        try:
+            tables = self.page.locator("table")
+            n = tables.count()
+        except Exception:
+            return None
+
+        def head_text(t) -> str:
+            for sel in ("thead", ""):
+                try:
+                    loc = t.locator(sel) if sel else t
+                    return fold(loc.first.inner_text(timeout=900))
+                except Exception:
+                    continue
+            return ""
+
+        # Passe 1 : table avec "embedded"/"ldap" (specifique collaborateur).
+        for i in range(n):
+            t = tables.nth(i)
+            h = head_text(t)
+            if ("embedded" in h or "ldap" in h) and "score nps" in h:
+                return t
+        # Passe 2 : "score nps" + "participation" mais PAS "site agent".
+        for i in range(n):
+            t = tables.nth(i)
+            h = head_text(t)
+            if "score nps" in h and "participation" in h and "site agent" not in h:
+                return t
+        return None
+
     def _read_agents_inline(self) -> list[AgentRow]:
         """Lit le <table> du widget collaborateur en faisant defiler la zone."""
-        container = self._widget_container(self.cfg.widget_agents)
-        if container is None:
+        table = self._agents_table()
+        if table is None:
             return []
         try:
-            container.scroll_into_view_if_needed(timeout=4000)
+            table.scroll_into_view_if_needed(timeout=4000)
         except Exception:
             pass
-        table = container.locator("table").first
-        try:
-            if table.count() == 0:
-                return []
-        except Exception:
-            return []
 
         headers: list[str] = []
         rows_by_key: dict[str, list[str]] = {}
