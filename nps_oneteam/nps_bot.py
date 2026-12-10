@@ -543,61 +543,129 @@ class QualtricsDashboard:
     def set_date_period(self, label: str) -> None:
         """Ouvre la pilule Date et selectionne une periode (Hier, Ce mois-ci...)."""
         log.info("Filtre Date -> %s", label)
-        # 1) Ouvrir la pilule Date (elle commence par le mot "Date").
-        opened = self._click_text(SELECTORS["date_pill_text"])
-        if not opened:
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        time.sleep(0.3)
+        if not self._open_date_pill():
             raise RuntimeError("Impossible d'ouvrir le filtre Date.")
         time.sleep(0.6)
-        # 2) Ouvrir le select de periode (affiche la valeur courante, ex "Ce mois-ci").
-        #    On tente un <select>, sinon un bouton texte.
-        if not self._open_period_select():
-            log.debug("Select periode non trouve via <select>, essai bouton.")
-        time.sleep(0.4)
-        # 3) Choisir la periode voulue.
-        if not self._choose_period_option(label):
+        if not self._select_period(label):
             raise RuntimeError(f"Periode '{label}' introuvable dans le menu Date.")
         self._wait_settle()
-        # 4) Refermer le popover Date (clic neutre).
         try:
             self.page.keyboard.press("Escape")
         except Exception:
             pass
         time.sleep(0.4)
 
-    def _open_period_select(self) -> bool:
-        # Essai 1 : un vrai <select>
+    def _open_date_pill(self) -> bool:
+        """Ouvre la pilule 'Date' du bandeau de filtres (verifie le popover)."""
+        cands = []
         try:
-            sel = self.page.locator("select").filter(
-                has_text=SELECTORS["date_period_select_hint"]
-            ).first
-            if sel.count() > 0:
-                return True  # on utilisera select_option plus bas
+            cands.append(self.page.get_by_role(
+                "button", name=re.compile(r"\bDate\b", re.I)))
         except Exception:
             pass
-        # Essai 2 : bouton affichant la periode courante
-        return self._click_text(SELECTORS["date_period_select_hint"])
+        try:
+            cands.append(self.page.locator("button, [role='button']")
+                         .filter(has_text=re.compile(r"\bDate\b")))
+        except Exception:
+            pass
+        try:
+            cands.append(self.page.get_by_text("Date", exact=True))
+        except Exception:
+            pass
+        for loc in cands:
+            try:
+                n = loc.count()
+            except Exception:
+                continue
+            for i in range(min(n, 8)):
+                try:
+                    el = loc.nth(i)
+                    el.scroll_into_view_if_needed(timeout=2000)
+                    el.click(timeout=2500)
+                    time.sleep(0.5)
+                    if self._date_popover_open():
+                        return True
+                except Exception:
+                    continue
+        return False
 
-    def _choose_period_option(self, label: str) -> bool:
-        # Essai via <select>
+    def _date_popover_open(self) -> bool:
+        for lbl in ["Affichage des donn", "Plage de dates", "Retablir au",
+                    "Toute la periode", "Personnaliser le delai"]:
+            try:
+                if self.page.get_by_text(lbl, exact=False).first.is_visible(
+                        timeout=700):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _select_period(self, label: str) -> bool:
+        """Dans le popover Date : ouvre le selecteur de periode et choisit `label`."""
+        if self._click_period_option(label):
+            return True
+        self._open_period_combobox()
+        time.sleep(0.4)
+        return self._click_period_option(label)
+
+    def _open_period_combobox(self) -> None:
+        for getter in (
+            lambda: self.page.get_by_role("combobox").first,
+            lambda: self.page.locator("[role='combobox']").first,
+            lambda: self.page.locator("select").first,
+        ):
+            try:
+                loc = getter()
+                if loc.count() > 0:
+                    loc.click(timeout=1800)
+                    return
+            except Exception:
+                continue
+        for cur in ["Ce mois-ci", "Aujourd'hui", "Hier", "Cette semaine",
+                    "Ce trimestre", "Cette année", "Plage de dates",
+                    "Toute la période"]:
+            if self._click_text(cur):
+                return
+
+    def _click_period_option(self, label: str) -> bool:
+        # <select> natif ?
         try:
             sel = self.page.locator("select").first
             if sel.count() > 0:
                 try:
-                    sel.select_option(label=label, timeout=2500)
+                    sel.select_option(label=label, timeout=1500)
                     return True
                 except Exception:
                     pass
         except Exception:
             pass
-        # Essai via item de menu (role option / texte)
+        # role=option
         try:
-            self.page.get_by_role("option", name=label, exact=False).first.click(
-                timeout=3000
-            )
-            return True
+            opt = self.page.get_by_role("option", name=label, exact=True).first
+            if opt.count() > 0 and opt.is_visible(timeout=800):
+                opt.click(timeout=1800)
+                return True
         except Exception:
             pass
-        return self._click_text(label, exact=True) or self._click_text(label)
+        # texte exact visible dans le menu ouvert
+        try:
+            loc = self.page.get_by_text(label, exact=True)
+            for i in range(min(loc.count(), 6)):
+                try:
+                    el = loc.nth(i)
+                    if el.is_visible(timeout=600):
+                        el.click(timeout=1500)
+                        return True
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return False
 
     # --- jauge NPS globale -------------------------------------------------
     def read_global_nps(self) -> float | None:
