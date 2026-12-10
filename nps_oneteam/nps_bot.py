@@ -1,0 +1,1897 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+===============================================================================
+ NPS -> Oneteam : robot de reporting automatique
+===============================================================================
+
+A LANCER SUR VOTRE PC WINDOWS (la ou vivent la session SSO Qualtrics et Oneteam).
+
+Ce que fait le script :
+  1. Ouvre UNE fois un navigateur (profil persistant) sur le dashboard Qualtrics.
+     Vous vous connectez en SSO la 1re fois -> la session est memorisee.
+     La page reste ouverte toute la journee.
+  2. Scheduler interne (fuseau Africa/Casablanca) :
+       - Rapport "matinal" une fois par jour (par defaut 08:00) :
+            J-1 / MTD (mois en cours) / Semaine en cours
+            x  Global + Wave 1 + Wave 2 + Wave 3
+            -> NPS par vague (global) + NPS par agent.
+       - Mise a jour "horaire" chaque heure de 08:00 a 19:00 :
+            NPS du jour (global) + NPS par agent.
+  3. Pour chaque envoi : remplit une maquette Excel (.xlsx), en exporte une
+     image (capture), et la poste dans Oneteam (canal "NPS Daily").
+
+Extraction fiable : on utilise le menu "..." -> "Afficher les donnees" de chaque
+widget (table paginee complete), donc on recupere TOUS les agents / commentaires.
+
+-------------------------------------------------------------------------------
+INSTALLATION (une seule fois) :
+    py -m pip install -r requirements.txt
+    py -m playwright install chromium
+
+PREMIER LANCEMENT (calibrage + login SSO) :
+    py nps_bot.py --inspect
+      -> connectez-vous en SSO dans la fenetre, puis le script vous montre ce
+         qu'il detecte. Ajustez si besoin la section SELECTORS plus bas.
+
+TESTS MANUELS :
+    py nps_bot.py --once-hourly      (une mise a jour horaire tout de suite)
+    py nps_bot.py --once-morning     (un rapport matinal complet tout de suite)
+
+EN PRODUCTION (laisser tourner toute la journee) :
+    py nps_bot.py --run
+===============================================================================
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import logging
+import os
+import re
+import sys
+import time
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+# ----------------------------------------------------------------------------
+# Fuseau horaire (Maroc). zoneinfo est inclus dans Python >= 3.9.
+# ----------------------------------------------------------------------------
+try:
+    from zoneinfo import ZoneInfo
+    TZ = ZoneInfo("Africa/Casablanca")
+except Exception:  # pragma: no cover - fallback si tzdata absent
+    TZ = dt.timezone(dt.timedelta(hours=1))  # Maroc = UTC+1 (approx.)
+
+# ----------------------------------------------------------------------------
+# Imports "lourds" rendus optionnels : le fichier compile meme hors Windows.
+# Les vrais imports echouent uniquement a l'execution si non installes.
+# ----------------------------------------------------------------------------
+try:
+    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
+    HAS_PLAYWRIGHT = True
+except Exception:
+    HAS_PLAYWRIGHT = False
+    PWTimeout = Exception  # type: ignore
+
+try:
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    HAS_OPENPYXL = True
+except Exception:
+    HAS_OPENPYXL = False
+
+
+# ===========================================================================
+#  CONFIG  -  ajustez ces valeurs selon votre environnement
+# ===========================================================================
+@dataclass
+class Config:
+    # --- Qualtrics ---------------------------------------------------------
+    dashboard_url: str = (
+        "https://leroymerlinglobal.qualtrics.com/reporting-dashboard/web/"
+        "6298ae8c01215500110b3b39/pages/"
+        "Page_4f410c1e-0662-41c1-af13-6752c54c0c26/view"
+    )
+    # Dossier de profil Chromium persistant (garde la session SSO).
+    user_data_dir: str = str(Path.home() / ".nps_oneteam" / "chromium_profile")
+    headless: bool = False  # SSO -> on garde la fenetre visible
+    nav_timeout_ms: int = 60_000
+    # Temps d'attente apres un changement de filtre (rechargement du widget)
+    settle_seconds: float = 3.5
+
+    # --- Filtres enregistres (menu "NPS - Rabat v" en haut a gauche) -------
+    saved_filter_global: str = "NPS - Rabat"
+    saved_filters_waves: dict[str, str] = field(default_factory=lambda: {
+        "Wave 1": "Wave 1",
+        "Wave 2": "Wave 2",
+        "Wave 3": "Wave 3",
+    })
+
+    # --- Libelles du menu "Date" ------------------------------------------
+    date_label_yesterday: str = "Hier"          # J-1
+    date_label_mtd: str = "Ce mois-ci"          # MTD
+    date_label_week: str = "Cette semaine"      # Semaine en cours
+    date_label_today: str = "Aujourd'hui"       # Journee en cours (horaire)
+
+    # --- Titres des widgets (tels qu'affiches sur le dashboard) -----------
+    widget_nps_gauge: str = "NPS"                               # jauge principale
+    widget_agents: str = "Indicateurs clés par collaborateur"  # table par agent
+    widget_comments: str = "Commentaires clients"              # retours clients
+
+    # --- Annuaire agents (LDAP -> Nom, Prenom, Vague) ---------------------
+    agents_csv: str = str(Path(__file__).resolve().parent / "agents.csv")
+
+    # --- Commentaires ------------------------------------------------------
+    # Nb max de commentaires lus dans le panneau.
+    comments_limit: int = 60
+    # Ouvrir "Afficher l'enregistrement complet" pour recuperer l'agent (LDAP)
+    # et le verbatim complet. Borne par comments_deep_limit (couteux).
+    comments_deep: bool = True
+    comments_deep_limit: int = 15
+
+    # --- Planification (heures locales Maroc) -----------------------------
+    morning_hour: int = 8          # heure du rapport matinal
+    morning_minute: int = 0
+    hourly_start: int = 8          # 1re mise a jour horaire
+    hourly_end: int = 19           # derniere mise a jour horaire (incluse)
+    poll_seconds: int = 20         # frequence de verification de l'horloge
+
+    # --- Sorties -----------------------------------------------------------
+    out_dir: str = str(Path.home() / "NPS_Oneteam_Reports")
+
+    # --- Oneteam (envoi) ---------------------------------------------------
+    # Mettre a True pour tenter l'envoi auto dans Oneteam (focus fenetre +
+    # collage image + Entree). Si False : l'image est copiee dans le presse-
+    # papier + enregistree, et vous collez avec Ctrl+V dans le canal.
+    oneteam_autosend: bool = True
+    # Sous-chaine du titre de la fenetre Oneteam (adapter si besoin).
+    oneteam_window_title: str = "Ever"
+    # Nom du canal cible (pour rappel/notification ; la selection du canal
+    # n'est pas automatisee : gardez le canal "NPS Daily" ouvert dans Oneteam).
+    oneteam_channel: str = "NPS Daily"
+    # Petite pause avant collage (laisser la fenetre prendre le focus).
+    oneteam_focus_pause: float = 1.2
+
+    def __post_init__(self) -> None:
+        Path(self.out_dir).mkdir(parents=True, exist_ok=True)
+        Path(self.user_data_dir).mkdir(parents=True, exist_ok=True)
+
+
+CFG = Config()
+
+
+# ===========================================================================
+#  SELECTORS  -  reglage fin du DOM (ajustez apres un "--inspect")
+# ===========================================================================
+# On privilegie des locateurs par TEXTE (robustes aux changements de classes).
+SELECTORS = {
+    # Element present uniquement quand le dashboard est charge (detection login).
+    "ready_marker_text": "Vue detaillee Foundever",
+    # Pilule/bouton du filtre Date (on clique dessus pour ouvrir le menu).
+    "date_pill_text": "Date",
+    # Dropdown des filtres enregistres (haut gauche).
+    "saved_filter_button_text": "NPS - Rabat",
+    # Dans le menu Date : le selecteur de periode affiche "Ce mois-ci v".
+    "date_period_select_hint": "Ce mois-ci",
+    # Menu "..." d'un widget : bouton d'options.
+    "widget_more_aria": "Options",          # aria-label possible
+    "widget_more_text": "...",              # fallback texte
+    # Entree du menu contextuel d'un widget.
+    "show_data_text": "Afficher les donnees",
+    # Modale "Afficher les donnees".
+    "modal_next_text": "",                  # bouton suivant (souvent une fleche)
+    "modal_close_aria": "Close",
+    # --- Commentaires clients ---
+    # Entree du menu "..." d'un commentaire.
+    "comment_full_record_text": "Afficher l'enregistrement complet",
+    # Titre de la modale "Registre complet".
+    "full_record_title": "Registre complet",
+    # Bouton de fermeture de "Registre complet".
+    "full_record_close_text": "Cloturer",
+    # Dans "Registre complet" : libelle de la ligne qui contient le LDAP agent.
+    "record_agent_label": "Nom AGENT",
+    # Libelle du verbatim (reponse ouverte). Adapter apres --inspect si besoin.
+    "record_verbatim_label": "Q5",
+}
+
+
+# ===========================================================================
+#  LOGGING
+# ===========================================================================
+LOG_PATH = Path(CFG.out_dir) / "nps_bot.log"
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(LOG_PATH, encoding="utf-8"),
+    ],
+)
+log = logging.getLogger("nps_bot")
+
+
+def now_tz() -> dt.datetime:
+    return dt.datetime.now(TZ)
+
+
+def deaccent(s: str) -> str:
+    """Enleve les accents pour comparer les libelles de maniere robuste."""
+    repl = (
+        ("é", "e"), ("è", "e"), ("ê", "e"), ("ë", "e"),
+        ("à", "a"), ("â", "a"), ("î", "i"), ("ï", "i"),
+        ("ô", "o"), ("ö", "o"), ("ù", "u"), ("û", "u"), ("ü", "u"),
+        ("ç", "c"), ("É", "E"), ("È", "E"), ("À", "A"),
+    )
+    for a, b in repl:
+        s = s.replace(a, b)
+    return s
+
+
+def parse_number(txt: str | None) -> float | None:
+    """Extrait le premier nombre (gere virgule decimale et %, espaces)."""
+    if not txt:
+        return None
+    t = txt.strip().replace(" ", " ").replace("%", "")
+    m = re.search(r"-?\d+(?:[.,]\d+)?", t)
+    if not m:
+        return None
+    try:
+        return float(m.group(0).replace(",", "."))
+    except ValueError:
+        return None
+
+
+# --- Recherche de texte insensible aux accents et a la casse (XPath) --------
+# Tables de pliage (meme longueur) pour XPath translate().
+_TR_SRC = "ABCDEFGHIJKLMNOPQRSTUVWXYZÀÂÄÉÈÊËÎÏÔÖÙÛÜÇàâäéèêëîïôöùûüç"
+_TR_DST = "abcdefghijklmnopqrstuvwxyzaaaeeeeiioouuucaaaeeeeiioouuuc"
+_FOLD = str.maketrans(_TR_SRC, _TR_DST)
+
+
+def fold(s: str | None) -> str:
+    """Minuscule + sans accents (cote Python)."""
+    return (s or "").translate(_FOLD)
+
+
+def _xp_translate() -> str:
+    return f'translate(normalize-space(.),"{_TR_SRC}","{_TR_DST}")'
+
+
+def xpath_leaf_contains(needle: str) -> str:
+    """XPath : element le plus interne contenant `needle` (accents/casse ignores)."""
+    f = fold(needle)
+    t = _xp_translate()
+    return (f'xpath=//*[contains({t},"{f}")]'
+            f'[not(.//*[contains({t},"{f}")])]')
+
+
+def xpath_any_contains(needle: str) -> str:
+    f = fold(needle)
+    return f'xpath=//*[contains({_xp_translate()},"{f}")]'
+
+
+def xpath_leaf_equals(needle: str) -> str:
+    """XPath : element le plus interne dont le texte EGALE `needle` (accents/casse)."""
+    f = fold(needle)
+    t = _xp_translate()
+    return f'xpath=//*[{t}="{f}"][not(.//*[{t}="{f}"])]'
+
+
+# ===========================================================================
+#  ANNUAIRE AGENTS (LDAP -> Nom, Prenom, Vague)
+# ===========================================================================
+@dataclass
+class AgentInfo:
+    ldap: str
+    nom: str
+    prenom: str
+    wave: str
+
+    @property
+    def display(self) -> str:
+        nom = self.nom.strip()
+        prenom = self.prenom.strip()
+        full = f"{nom} {prenom}".strip()
+        return full if full else self.ldap
+
+
+class AgentDirectory:
+    """Charge agents.csv et resout un LDAP en Nom/Prenom/Vague."""
+
+    def __init__(self, csv_path: str) -> None:
+        self._by_ldap: dict[str, AgentInfo] = {}
+        self._load(csv_path)
+
+    def _load(self, csv_path: str) -> None:
+        import csv
+        p = Path(csv_path)
+        if not p.exists():
+            log.warning("Annuaire agents introuvable: %s (affichage LDAP brut).",
+                        csv_path)
+            return
+        try:
+            with p.open(encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    ldap = (row.get("ldap") or "").strip()
+                    if not ldap or ldap.startswith("#"):
+                        continue
+                    self._by_ldap[ldap] = AgentInfo(
+                        ldap=ldap,
+                        nom=(row.get("nom") or "").strip(),
+                        prenom=(row.get("prenom") or "").strip(),
+                        wave=str(row.get("wave") or "").strip(),
+                    )
+            log.info("Annuaire agents charge : %d agents.", len(self._by_ldap))
+        except Exception as e:  # noqa: BLE001
+            log.warning("Lecture annuaire agents echouee: %s", e)
+
+    def get(self, ldap: str) -> AgentInfo | None:
+        return self._by_ldap.get((ldap or "").strip())
+
+    def name(self, ldap: str) -> str:
+        info = self.get(ldap)
+        return info.display if info else (ldap or "").strip()
+
+    def wave(self, ldap: str) -> str:
+        info = self.get(ldap)
+        return info.wave if info else ""
+
+
+# Instance globale (chargee au demarrage).
+DIRECTORY = AgentDirectory(CFG.agents_csv)
+
+
+# ===========================================================================
+#  STRUCTURES DE DONNEES
+# ===========================================================================
+@dataclass
+class AgentRow:
+    ldap: str
+    score_nps: float | None
+    csat: float | None
+    csat_agent: float | None
+    taux_resolution: float | None
+    nb_participations: float | None
+    raw: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class CommentRow:
+    note: str
+    magasin: str
+    region: str
+    anciennete: str
+    texte: str
+    agent_ldap: str = ""
+    agent_nom: str = ""
+    csat_agent: str = ""
+    resolution: str = ""
+    extra: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
+class ScopeSnapshot:
+    scope: str            # "Global", "Wave 1", ...
+    period: str           # "J-1", "MTD", ...
+    nps_global: float | None
+    agents: list[AgentRow] = field(default_factory=list)
+    comments: list[CommentRow] = field(default_factory=list)
+
+
+# ===========================================================================
+#  SCRAPER QUALTRICS (Playwright, page persistante)
+# ===========================================================================
+class QualtricsDashboard:
+    def __init__(self, cfg: Config) -> None:
+        if not HAS_PLAYWRIGHT:
+            raise RuntimeError(
+                "Playwright non installe. Faites : "
+                "py -m pip install playwright && py -m playwright install chromium"
+            )
+        self.cfg = cfg
+        self._pw = None
+        self._ctx = None
+        self.page = None
+
+    # --- cycle de vie ------------------------------------------------------
+    def start(self) -> None:
+        log.info("Lancement du navigateur (profil persistant)...")
+        self._pw = sync_playwright().start()
+        self._ctx = self._pw.chromium.launch_persistent_context(
+            user_data_dir=self.cfg.user_data_dir,
+            headless=self.cfg.headless,
+            viewport={"width": 1920, "height": 1080},
+            args=["--start-maximized"],
+        )
+        self.page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
+        self.page.set_default_timeout(self.cfg.nav_timeout_ms)
+        self.goto_dashboard()
+
+    def stop(self) -> None:
+        try:
+            if self._ctx:
+                self._ctx.close()
+        finally:
+            if self._pw:
+                self._pw.stop()
+
+    def goto_dashboard(self) -> None:
+        log.info("Ouverture du dashboard...")
+        self.page.goto(self.cfg.dashboard_url, wait_until="domcontentloaded")
+        self.ensure_ready()
+
+    def ensure_ready(self) -> None:
+        """Attend que le dashboard soit charge ; sinon demande le login SSO."""
+        marker = SELECTORS["ready_marker_text"]
+        deadline = time.time() + 300  # 5 min pour se connecter si besoin
+        asked = False
+        while time.time() < deadline:
+            try:
+                # Marqueur = titre de page OU presence du widget NPS.
+                if (self._text_present(marker)
+                        or self._text_present(self.cfg.widget_nps_gauge)):
+                    log.info("Dashboard pret.")
+                    self._wait_settle()
+                    self.reveal_widgets()
+                    return
+            except Exception:
+                pass
+            if not asked:
+                log.warning(
+                    ">>> Connectez-vous en SSO dans la fenetre si besoin. "
+                    "J'attends que le dashboard s'affiche..."
+                )
+                asked = True
+            time.sleep(2)
+        raise RuntimeError("Dashboard non charge (timeout). Verifiez le SSO/URL.")
+
+    # --- utilitaires bas niveau -------------------------------------------
+    def _wait_settle(self) -> None:
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=15_000)
+        except PWTimeout:
+            pass
+        time.sleep(self.cfg.settle_seconds)
+
+    def _leaf(self, text: str):
+        """Element le plus interne contenant `text` (accents/casse ignores)."""
+        try:
+            loc = self.page.locator(xpath_leaf_contains(text))
+            return loc if loc.count() > 0 else None
+        except Exception:
+            return None
+
+    def _text_present(self, text: str) -> bool:
+        # 1) Recherche directe (accents ignores).
+        try:
+            loc = self._leaf(text)
+            if loc is not None and loc.first.is_visible(timeout=1200):
+                return True
+        except Exception:
+            pass
+        # 2) 2e chance apres defilement (widgets charges paresseusement).
+        try:
+            self.reveal_widgets()
+            loc = self._leaf(text)
+            return bool(loc is not None and loc.first.is_visible(timeout=1200))
+        except Exception:
+            return False
+
+    def _click_text(self, text: str, exact: bool = False, timeout: int = 8000) -> bool:
+        # On tente le locateur "leaf" (accents ignores), puis get_by_text en secours.
+        for getter in (
+            lambda: self.page.locator(xpath_leaf_contains(text)).first,
+            lambda: self.page.get_by_text(text, exact=exact).first,
+        ):
+            try:
+                loc = getter()
+                loc.scroll_into_view_if_needed(timeout=2500)
+                loc.click(timeout=timeout)
+                return True
+            except Exception as e:  # noqa: BLE001
+                log.debug("clic '%s' echoue: %s", text, e)
+        return False
+
+    def reveal_widgets(self) -> None:
+        """Fait defiler toute la page pour forcer le rendu des widgets lazy."""
+        try:
+            prev = -1
+            for _ in range(14):
+                h = self.page.evaluate("() => document.body.scrollHeight")
+                self.page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+                time.sleep(0.5)
+                if h == prev:
+                    break
+                prev = h
+            self.page.evaluate("() => window.scrollTo(0, 0)")
+            time.sleep(0.4)
+        except Exception as e:  # noqa: BLE001
+            log.debug("reveal_widgets: %s", e)
+
+    # --- filtres -----------------------------------------------------------
+    def select_saved_filter(self, name: str) -> None:
+        """Ouvre le dropdown des filtres enregistres et choisit `name`."""
+        log.info("Filtre enregistre -> %s", name)
+        ok = self._click_text(SELECTORS["saved_filter_button_text"])
+        if not ok:
+            # Le bouton affiche peut-etre deja le nom d'une wave : on cherche
+            # un bouton de filtre generique en haut de page.
+            self._click_any_filter_button()
+        time.sleep(0.6)
+        # Choix de l'entree dans le menu deroulant.
+        chosen = self._click_text(name, exact=True)
+        if not chosen:
+            self._click_text(name, exact=False)
+        self._wait_settle()
+
+    def _click_any_filter_button(self) -> None:
+        for lbl in [self.cfg.saved_filter_global, "Wave 1", "Wave 2", "Wave 3"]:
+            if self._click_text(lbl):
+                return
+
+    def set_date_period(self, label: str) -> None:
+        """Ouvre la pilule Date et selectionne une periode (Hier, Ce mois-ci...)."""
+        log.info("Filtre Date -> %s", label)
+        # 1) Ouvrir la pilule Date (elle commence par le mot "Date").
+        opened = self._click_text(SELECTORS["date_pill_text"])
+        if not opened:
+            raise RuntimeError("Impossible d'ouvrir le filtre Date.")
+        time.sleep(0.6)
+        # 2) Ouvrir le select de periode (affiche la valeur courante, ex "Ce mois-ci").
+        #    On tente un <select>, sinon un bouton texte.
+        if not self._open_period_select():
+            log.debug("Select periode non trouve via <select>, essai bouton.")
+        time.sleep(0.4)
+        # 3) Choisir la periode voulue.
+        if not self._choose_period_option(label):
+            raise RuntimeError(f"Periode '{label}' introuvable dans le menu Date.")
+        self._wait_settle()
+        # 4) Refermer le popover Date (clic neutre).
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        time.sleep(0.4)
+
+    def _open_period_select(self) -> bool:
+        # Essai 1 : un vrai <select>
+        try:
+            sel = self.page.locator("select").filter(
+                has_text=SELECTORS["date_period_select_hint"]
+            ).first
+            if sel.count() > 0:
+                return True  # on utilisera select_option plus bas
+        except Exception:
+            pass
+        # Essai 2 : bouton affichant la periode courante
+        return self._click_text(SELECTORS["date_period_select_hint"])
+
+    def _choose_period_option(self, label: str) -> bool:
+        # Essai via <select>
+        try:
+            sel = self.page.locator("select").first
+            if sel.count() > 0:
+                try:
+                    sel.select_option(label=label, timeout=2500)
+                    return True
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # Essai via item de menu (role option / texte)
+        try:
+            self.page.get_by_role("option", name=label, exact=False).first.click(
+                timeout=3000
+            )
+            return True
+        except Exception:
+            pass
+        return self._click_text(label, exact=True) or self._click_text(label)
+
+    # --- jauge NPS globale -------------------------------------------------
+    def read_global_nps(self) -> float | None:
+        """Lit le nombre central de la jauge 'NPS' (titre 'NPS' exact)."""
+        txt = ""
+        # 1) Titre 'NPS' exact -> conteneur widget -> textContent (SVG inclus).
+        try:
+            title = self.page.locator(xpath_leaf_equals(self.cfg.widget_nps_gauge)).first
+            if title.count() > 0:
+                try:
+                    title.scroll_into_view_if_needed(timeout=3000)
+                except Exception:
+                    pass
+                for xp in ["xpath=ancestor::div[4]", "xpath=ancestor::div[3]",
+                           "xpath=ancestor::div[2]"]:
+                    try:
+                        cont = title.locator(xp).first
+                        t = cont.evaluate("el => el.textContent || ''")
+                        if t and fold(t).count("nps") <= 3:  # evite d'englober toute la page
+                            txt = t
+                            break
+                    except Exception:
+                        continue
+        except Exception as e:  # noqa: BLE001
+            log.debug("titre NPS exact: %s", e)
+        # 2) Secours : conteneur generique.
+        if not txt:
+            try:
+                widget = self._widget_container(self.cfg.widget_nps_gauge)
+                if widget is not None:
+                    txt = widget.evaluate("el => el.textContent || ''")
+            except Exception as e:  # noqa: BLE001
+                log.warning("Lecture jauge NPS echouee: %s", e)
+        if not txt:
+            log.warning("Widget jauge NPS introuvable / vide.")
+            return None
+        return self._parse_gauge_value(txt)
+
+    @staticmethod
+    def _parse_gauge_value(txt: str) -> float | None:
+        """
+        Texte type : "NPS 8 75 ▲ +40 par rapport à la semaine précédente (35)".
+          - 8  = compteur de participations (badge, a ignorer)
+          - 75 = valeur NPS de la jauge (ce qu'on veut)
+          - +40 / (35) = variation vs semaine precedente (a ignorer)
+        Regle : on coupe juste AVANT le bloc "±N par rapport ..." puis on prend
+        le DERNIER entier dans [-100, 100] (la valeur de la jauge suit le badge).
+        """
+        clean = txt.replace(" ", " ")
+        folded = fold(clean)  # meme longueur (translate 1:1) -> indices alignes
+        # Coupe avant la variation "±N par rapport".
+        m = re.search(r"[+-]\s*\d+\s*par\s*rapport", folded)
+        if m:
+            head = clean[:m.start()]
+        elif "par rapport" in folded:
+            head = clean[:folded.find("par rapport")]
+        else:
+            head = clean
+        nums = re.findall(r"-?\d+(?:[.,]\d+)?", head.replace(" ", " "))
+        vals = [v for v in (parse_number(n) for n in nums) if v is not None]
+        cand = [v for v in vals if -100 <= v <= 100 and float(v).is_integer()]
+        return cand[-1] if cand else None
+
+    def _widget_container(self, title: str):
+        """Renvoie le conteneur (ancetre) d'un widget identifie par son titre."""
+        leaf = self._leaf(title)
+        if leaf is None:
+            # 2e chance apres defilement.
+            self.reveal_widgets()
+            leaf = self._leaf(title)
+            if leaf is None:
+                return None
+        title_loc = leaf.first
+        try:
+            title_loc.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        # 1) Ancetre "widget" (section/div avec table ou classe widget).
+        for xp in [
+            "xpath=ancestor::*[self::section or self::div]"
+            "[.//table or contains(@class,'widget') or contains(@class,'Widget') "
+            "or contains(@class,'card') or contains(@class,'Card')][1]",
+            "xpath=ancestor::div[3]",
+            "xpath=ancestor::div[2]",
+        ]:
+            try:
+                cand = title_loc.locator(xp).first
+                if cand.count() > 0:
+                    return cand
+            except Exception:
+                continue
+        return title_loc
+
+    # --- "Afficher les donnees" (table complete, paginee) -----------------
+    def open_show_data(self, widget_title: str) -> bool:
+        """Ouvre '... -> Afficher les donnees' pour le widget donne."""
+        log.info("Ouverture 'Afficher les donnees' : %s", widget_title)
+        leaf = self._leaf(widget_title)
+        if leaf is None:
+            self.reveal_widgets()
+            leaf = self._leaf(widget_title)
+        if leaf is None:
+            log.warning("Titre widget '%s' introuvable.", widget_title)
+            return False
+        title_loc = leaf.first
+        try:
+            title_loc.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        time.sleep(0.4)
+        # Survol pour faire apparaitre le "..." puis clic.
+        try:
+            title_loc.hover(timeout=3000)
+        except Exception:
+            pass
+        clicked = self._click_widget_more(widget_title)
+        if not clicked:
+            log.warning("Bouton '...' non trouve pour %s", widget_title)
+            return False
+        time.sleep(0.5)
+        if not self._click_text(SELECTORS["show_data_text"]):
+            log.warning("'Afficher les donnees' non trouve pour %s", widget_title)
+            return False
+        # Attendre la modale.
+        try:
+            self.page.get_by_text("Afficher les donnees", exact=False).first.wait_for(
+                timeout=8000
+            )
+        except Exception:
+            pass
+        time.sleep(0.8)
+        return True
+
+    def _click_widget_more(self, widget_title: str) -> bool:
+        # Cherche un bouton d'options proche du titre du widget.
+        container = self._widget_container(widget_title)
+        candidates = []
+        if container is not None:
+            candidates.append(
+                container.get_by_role("button", name=re.compile("option|more|\\.\\.\\.", re.I))
+            )
+            candidates.append(container.locator("button[aria-label], [role='button'][aria-label]"))
+        # Fallback global
+        candidates.append(
+            self.page.get_by_role("button", name=re.compile("option|more", re.I))
+        )
+        for loc in candidates:
+            try:
+                n = loc.count()
+                for i in range(min(n, 6)):
+                    try:
+                        loc.nth(i).click(timeout=1500)
+                        return True
+                    except Exception:
+                        continue
+            except Exception:
+                continue
+        # Dernier recours : cliquer un element contenant "..."
+        return self._click_text("...", exact=False, timeout=2500)
+
+    def read_modal_table(self) -> tuple[list[str], list[list[str]]]:
+        """Lit entetes + toutes les lignes de la modale (gere la pagination)."""
+        headers: list[str] = []
+        all_rows: list[list[str]] = []
+        seen_pages: set[str] = set()
+        for _ in range(50):  # garde-fou
+            table = self._modal_table_locator()
+            if table is None:
+                break
+            h, rows = self._read_one_table(table)
+            if h and not headers:
+                headers = h
+            # Signature de page pour detecter la fin.
+            sig = "|".join(rows[0]) if rows else ""
+            if sig and sig in seen_pages and rows:
+                break
+            seen_pages.add(sig)
+            all_rows.extend(rows)
+            if not self._modal_next_page():
+                break
+            time.sleep(0.7)
+        self._close_modal()
+        return headers, all_rows
+
+    def _modal_table_locator(self):
+        try:
+            dlg = self.page.get_by_role("dialog").first
+            if dlg.count() > 0:
+                t = dlg.locator("table").first
+                if t.count() > 0:
+                    return t
+        except Exception:
+            pass
+        try:
+            t = self.page.locator("table").last
+            return t if t.count() > 0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _read_one_table(table) -> tuple[list[str], list[list[str]]]:
+        headers: list[str] = []
+        rows: list[list[str]] = []
+        try:
+            head_cells = table.locator("thead th, thead td")
+            for i in range(head_cells.count()):
+                headers.append(head_cells.nth(i).inner_text().strip())
+        except Exception:
+            pass
+        try:
+            body_rows = table.locator("tbody tr")
+            rc = body_rows.count()
+            if rc == 0:
+                body_rows = table.locator("tr")
+                rc = body_rows.count()
+            for r in range(rc):
+                cells = body_rows.nth(r).locator("th, td")
+                row = [cells.nth(c).inner_text().strip() for c in range(cells.count())]
+                if any(v for v in row):
+                    rows.append(row)
+        except Exception:
+            pass
+        # Si pas d'entetes et 1re ligne ressemble a des titres, la promouvoir.
+        if not headers and rows and all(not parse_number(x) for x in rows[0]):
+            headers = rows.pop(0)
+        return headers, rows
+
+    def _modal_next_page(self) -> bool:
+        # Cherche un bouton "suivant" (fleche) actif dans la modale.
+        try:
+            dlg = self.page.get_by_role("dialog").first
+            root = dlg if dlg.count() > 0 else self.page
+            nxt = root.get_by_role("button", name=re.compile("suivant|next|›|>", re.I))
+            if nxt.count() > 0:
+                btn = nxt.first
+                if btn.is_enabled():
+                    btn.click(timeout=2500)
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _close_modal(self) -> None:
+        try:
+            self.page.keyboard.press("Escape")
+            time.sleep(0.3)
+        except Exception:
+            pass
+        # Bouton de fermeture explicite si Escape n'a pas suffi.
+        try:
+            dlg = self.page.get_by_role("dialog")
+            if dlg.count() > 0 and dlg.first.is_visible(timeout=800):
+                self._click_text("×", exact=False, timeout=1500)
+        except Exception:
+            pass
+        time.sleep(0.3)
+
+    # --- lecture metier ----------------------------------------------------
+    def read_agents(self) -> list[AgentRow]:
+        if not self.open_show_data(self.cfg.widget_agents):
+            log.warning("Lecture agents : widget non ouvert.")
+            return []
+        headers, rows = self.read_modal_table()
+        return self._rows_to_agents(headers, rows)
+
+    @staticmethod
+    def _rows_to_agents(headers: list[str], rows: list[list[str]]) -> list[AgentRow]:
+        hmap = {deaccent(h).lower(): i for i, h in enumerate(headers)}
+
+        def col(*keys: str):
+            for k in keys:
+                for h, i in hmap.items():
+                    if k in h:
+                        return i
+            return None
+
+        i_ldap = col("ldap", "embedded", "collaborateur")
+        i_nps = col("score nps", "nps")
+        i_csat = col("csat")
+        i_csat_agent = col("csat agent")
+        i_res = col("resolution")
+        i_part = col("participation")
+
+        def get(row, idx):
+            return row[idx] if idx is not None and idx < len(row) else ""
+
+        agents: list[AgentRow] = []
+        for row in rows:
+            ldap = (get(row, i_ldap) or (row[0] if row else "")).strip()
+            if not ldap:
+                continue
+            agents.append(AgentRow(
+                ldap=ldap,
+                score_nps=parse_number(get(row, i_nps)),
+                csat=parse_number(get(row, i_csat)),
+                csat_agent=parse_number(get(row, i_csat_agent)),
+                taux_resolution=parse_number(get(row, i_res)),
+                nb_participations=parse_number(get(row, i_part)),
+                raw={h: (row[i] if i < len(row) else "") for h, i in
+                     ((hh, ii) for ii, hh in enumerate(headers))},
+            ))
+        # Dedoublonnage par ldap (en gardant la 1re occurrence).
+        uniq: dict[str, AgentRow] = {}
+        for a in agents:
+            uniq.setdefault(a.ldap, a)
+        return list(uniq.values())
+
+    def read_comments(self, limit: int | None = None,
+                      deep: bool | None = None,
+                      deep_limit: int | None = None) -> list[CommentRow]:
+        """
+        Lit les commentaires clients du panneau 'Commentaires clients'.
+          - Lecture du panneau : note, magasin, region, anciennete, verbatim.
+          - Si deep : ouvre '... -> Afficher l'enregistrement complet' pour les
+            `deep_limit` premiers commentaires -> recupere l'agent (LDAP) et le
+            verbatim complet, puis mappe l'agent en Nom/Prenom.
+        """
+        limit = self.cfg.comments_limit if limit is None else limit
+        deep = self.cfg.comments_deep if deep is None else deep
+        deep_limit = self.cfg.comments_deep_limit if deep_limit is None else deep_limit
+
+        container = self._widget_container(self.cfg.widget_comments)
+        if container is None:
+            log.warning("Panneau 'Commentaires clients' introuvable.")
+            return []
+
+        self._scroll_comments(container)
+        cards = self._comment_cards(container)
+        comments: list[CommentRow] = []
+        for i in range(min(len(cards), limit)):
+            try:
+                comments.append(self._parse_comment_card(cards[i]))
+            except Exception as e:  # noqa: BLE001
+                log.debug("parse carte commentaire %d: %s", i, e)
+
+        # Fallback texte si aucune carte detectee.
+        if not comments:
+            try:
+                txt = container.inner_text(timeout=4000)
+                for block in self._split_comment_text(txt):
+                    comments.append(block)
+            except Exception:
+                pass
+
+        # Lecture approfondie (registre complet) pour attribuer l'agent.
+        if deep and comments:
+            self._enrich_comments_with_records(container, comments, deep_limit)
+
+        return comments[:limit]
+
+    # --- helpers commentaires ---------------------------------------------
+    def _scroll_comments(self, container) -> None:
+        """Fait defiler le panneau pour charger un maximum de commentaires."""
+        try:
+            for _ in range(8):
+                container.evaluate(
+                    "el => { const s = el.querySelector('*'); "
+                    "el.scrollTop = el.scrollHeight; }"
+                )
+                time.sleep(0.4)
+        except Exception:
+            pass
+        # Remonter en haut (commentaires recents d'abord).
+        try:
+            container.evaluate("el => { el.scrollTop = 0; }")
+        except Exception:
+            pass
+        time.sleep(0.3)
+
+    def _comment_cards(self, container):
+        """Renvoie une liste de locateurs, un par carte de commentaire."""
+        for sel in [
+            "[class*='comment']", "[class*='Comment']",
+            "[class*='response']", "[class*='record']",
+            "li", "article",
+        ]:
+            try:
+                loc = container.locator(sel)
+                n = loc.count()
+                if 1 < n < 500:
+                    return [loc.nth(i) for i in range(n)]
+            except Exception:
+                continue
+        return []
+
+    @staticmethod
+    def _parse_comment_card(card) -> CommentRow:
+        txt = card.inner_text(timeout=3000)
+        lines = [l.strip() for l in txt.splitlines() if l.strip()]
+        note = ""
+        magasin = ""
+        region = ""
+        anciennete = ""
+        # 1re ligne numerique = note NPS (0..10).
+        if lines and re.fullmatch(r"-?\d{1,2}", lines[0]):
+            note = lines[0]
+            lines = lines[1:]
+        # Ligne d'en-tete : "Magasin ... REGION • il y a X".
+        if lines:
+            head = lines[0]
+            m = re.search(r"(.*?)\s*[•·]\s*(.*?)(?:\s*[•·]\s*(il y a.*))?$", head)
+            if m:
+                magasin = (m.group(1) or "").strip()
+                region = (m.group(2) or "").strip()
+                anciennete = (m.group(3) or "").strip()
+            else:
+                magasin = head
+            lines = lines[1:]
+        texte = " ".join(lines).strip()
+        return CommentRow(note=note, magasin=magasin, region=region,
+                          anciennete=anciennete, texte=texte)
+
+    @staticmethod
+    def _split_comment_text(txt: str) -> list[CommentRow]:
+        out: list[CommentRow] = []
+        for line in [l.strip() for l in txt.splitlines() if l.strip()]:
+            if line.lower().startswith("commentaires"):
+                continue
+            out.append(CommentRow("", "", "", "", line))
+        return out
+
+    def _enrich_comments_with_records(self, container, comments: list[CommentRow],
+                                      deep_limit: int) -> None:
+        """Ouvre 'Afficher l'enregistrement complet' pour les 1ers commentaires."""
+        cards = self._comment_cards(container)
+        for i in range(min(len(cards), deep_limit, len(comments))):
+            try:
+                card = cards[i]
+                try:
+                    card.scroll_into_view_if_needed(timeout=3000)
+                    card.hover(timeout=2000)
+                except Exception:
+                    pass
+                # "..." de la carte
+                opened = False
+                for loc in [
+                    card.get_by_role("button",
+                                     name=re.compile("option|more|\\.\\.\\.", re.I)),
+                    card.locator("button[aria-label], [role='button']"),
+                ]:
+                    try:
+                        if loc.count() > 0:
+                            loc.last.click(timeout=1500)
+                            opened = True
+                            break
+                    except Exception:
+                        continue
+                if not opened:
+                    continue
+                time.sleep(0.4)
+                if not self._click_text(SELECTORS["comment_full_record_text"]):
+                    self.page.keyboard.press("Escape")
+                    continue
+                time.sleep(0.6)
+                record = self._read_registre_complet()
+                self._apply_record(comments[i], record)
+                self._close_full_record()
+            except Exception as e:  # noqa: BLE001
+                log.debug("enrichissement commentaire %d: %s", i, e)
+                try:
+                    self.page.keyboard.press("Escape")
+                except Exception:
+                    pass
+
+    def _read_registre_complet(self) -> dict[str, str]:
+        """Lit la modale 'Registre complet' en dict {label: valeur}."""
+        data: dict[str, str] = {}
+        try:
+            dlg = self.page.get_by_role("dialog").first
+            root = dlg if dlg.count() > 0 else self.page
+            rows = root.locator("tr")
+            n = rows.count()
+            for r in range(n):
+                cells = rows.nth(r).locator("th, td")
+                if cells.count() >= 2:
+                    k = cells.nth(0).inner_text().strip()
+                    v = cells.nth(1).inner_text().strip()
+                    if k:
+                        data[k] = v
+            if not data:
+                # Fallback : parse texte "label  valeur" par paires de lignes.
+                txt = root.inner_text(timeout=3000)
+                lines = [l.strip() for l in txt.splitlines() if l.strip()]
+                for a, b in zip(lines[0::2], lines[1::2]):
+                    data[a] = b
+        except Exception as e:  # noqa: BLE001
+            log.debug("lecture registre complet: %s", e)
+        return data
+
+    def _apply_record(self, comment: CommentRow, record: dict[str, str]) -> None:
+        if not record:
+            return
+        norm = {fold(k): v for k, v in record.items()}
+
+        def find(*keys):
+            for k in keys:
+                for kk, vv in norm.items():
+                    if k in kk:
+                        return vv
+            return ""
+
+        # --- Agent (LDAP) : libelle contenant "agent" dont la valeur est un ---
+        # --- identifiant numerique. Ex : "Prenom NOM ldap AGENT" = 10229039. --
+        ldap = ""
+        best_rank = -1
+        for kk, vv in norm.items():
+            if "agent" not in kk:
+                continue
+            digits = re.fullmatch(r"\d{5,}", (vv or "").strip())
+            if not digits:
+                continue
+            rank = (2 if "ldap" in kk else 0) + (1 if "nom" in kk else 0)
+            if rank > best_rank:
+                best_rank, ldap = rank, vv.strip()
+        if ldap:
+            comment.agent_ldap = ldap
+            comment.agent_nom = DIRECTORY.name(ldap)
+
+        comment.csat_agent = find("csat agent")
+        comment.resolution = find("resolution value", "resolution")
+
+        # --- Verbatim complet : "Comments Entités" (exact), sinon variantes. ---
+        verbatim = norm.get("comments entites", "")
+        if not verbatim:
+            # Cherche un libelle "comments entites" SANS suffixe " - ...".
+            for kk, vv in norm.items():
+                if kk.strip() == "comments entites":
+                    verbatim = vv
+                    break
+        if not verbatim:
+            verbatim = find("q5 - verbatim", "verbatim", "commentaire",
+                            "reponse ouverte")
+        if verbatim and len(verbatim) > len(comment.texte):
+            comment.texte = verbatim
+        comment.extra = record
+
+    def _close_full_record(self) -> None:
+        if not self._click_text(SELECTORS["full_record_close_text"]):
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+        time.sleep(0.3)
+
+    # --- snapshot complet pour un (scope, periode) ------------------------
+    def snapshot(self, scope: str, period_label: str, period_name: str,
+                 saved_filter: str, with_comments: bool = False) -> ScopeSnapshot:
+        log.info("---- Snapshot scope=%s periode=%s ----", scope, period_name)
+        self.select_saved_filter(saved_filter)
+        self.set_date_period(period_label)
+        nps = self.read_global_nps()
+        agents = self.read_agents()
+        comments = self.read_comments() if with_comments else []
+        log.info("scope=%s periode=%s -> NPS=%s agents=%d commentaires=%d",
+                 scope, period_name, nps, len(agents), len(comments))
+        return ScopeSnapshot(scope=scope, period=period_name, nps_global=nps,
+                             agents=agents, comments=comments)
+
+    # --- mode inspection (calibrage) --------------------------------------
+    def inspect(self) -> None:
+        log.info("=== MODE INSPECTION ===")
+        log.info("URL courante : %s", self.page.url)
+        self.reveal_widgets()
+
+        dump_lines: list[str] = [f"URL: {self.page.url}", ""]
+
+        # 1) Presence des widgets.
+        for title in [self.cfg.widget_nps_gauge, self.cfg.widget_agents,
+                      self.cfg.widget_comments]:
+            present = self._text_present(title)
+            msg = f"Widget '{title}' : {'TROUVE' if present else 'ABSENT'}"
+            log.info(msg)
+            dump_lines.append(msg)
+
+        # 2) Dump des libelles candidats (pour recaler la config si besoin).
+        dump_lines.append("\n--- Libelles contenant des mots-cles ---")
+        for kw in ["nps", "indicateurs", "collaborateur", "commentaires",
+                   "afficher", "site", "motif"]:
+            try:
+                loc = self.page.locator(xpath_leaf_contains(kw))
+                n = min(loc.count(), 25)
+                found = []
+                for i in range(n):
+                    try:
+                        t = loc.nth(i).inner_text(timeout=600).strip()
+                        if t and len(t) < 90:
+                            found.append(t)
+                    except Exception:
+                        continue
+                uniq = sorted(set(found))
+                dump_lines.append(f"[{kw}] ({len(uniq)}): " + " | ".join(uniq[:25]))
+            except Exception as e:  # noqa: BLE001
+                dump_lines.append(f"[{kw}] erreur: {e}")
+
+        # 3) Nombre de tables sur la page.
+        try:
+            ntab = self.page.locator("table").count()
+            dump_lines.append(f"\nNombre de <table> sur la page : {ntab}")
+        except Exception:
+            pass
+
+        # 4) Lectures metier.
+        nps = self.read_global_nps()
+        log.info("Jauge NPS lue = %s", nps)
+        dump_lines.append(f"\nJauge NPS lue = {nps}")
+
+        agents = self.read_agents()
+        log.info("Agents detectes = %d", len(agents))
+        dump_lines.append(f"Agents detectes = {len(agents)}")
+        for a in agents[:8]:
+            line = (f"  {a.ldap} ({DIRECTORY.name(a.ldap)}) | NPS={a.score_nps} "
+                    f"CSAT={a.csat} res={a.taux_resolution} part={a.nb_participations}")
+            log.info(line)
+            dump_lines.append(line)
+
+        comments = self.read_comments(limit=6, deep=False)
+        log.info("Commentaires detectes (apercu) = %d", len(comments))
+        dump_lines.append(f"Commentaires detectes = {len(comments)}")
+        for c in comments[:5]:
+            line = f"  [{c.note}] {c.magasin} / {c.region} : {c.texte[:80]}"
+            log.info(line)
+            dump_lines.append(line)
+
+        # 5) Ecriture du fichier de diagnostic + capture.
+        dump = Path(CFG.out_dir) / "inspect_dump.txt"
+        try:
+            dump.write_text("\n".join(dump_lines), encoding="utf-8")
+            log.info(">>> Diagnostic ecrit : %s  (envoyez-moi ce fichier si un "
+                     "widget reste ABSENT)", dump)
+        except Exception:
+            pass
+        shot = Path(CFG.out_dir) / "inspect_screenshot.png"
+        try:
+            self.page.screenshot(path=str(shot), full_page=True)
+            log.info("Capture d'ecran du dashboard : %s", shot)
+        except Exception:
+            pass
+
+
+# ===========================================================================
+#  MAQUETTE EXCEL + EXPORT IMAGE
+# ===========================================================================
+# Styles
+_THIN = Side(style="thin", color="D0D0D0")
+_BORDER = Border(left=_THIN, right=_THIN, top=_THIN, bottom=_THIN)
+_HDR_FILL = PatternFill("solid", fgColor="1F4E78")
+_SUB_FILL = PatternFill("solid", fgColor="D9E1F2")
+_WAVE_FILL = PatternFill("solid", fgColor="E2EFDA")
+_HDR_FONT = Font(bold=True, color="FFFFFF", size=11)
+_TITLE_FONT = Font(bold=True, size=14, color="1F4E78")
+_CENTER = Alignment(horizontal="center", vertical="center", wrap_text=True)
+_LEFT = Alignment(horizontal="left", vertical="center", wrap_text=True)
+
+
+def _nps_fill(v: float | None) -> PatternFill | None:
+    if v is None:
+        return None
+    if v >= 65:
+        return PatternFill("solid", fgColor="C6EFCE")   # vert
+    if v >= 50:
+        return PatternFill("solid", fgColor="FFEB9C")   # jaune
+    return PatternFill("solid", fgColor="FFC7CE")       # rouge
+
+
+def _comment_note_fill(note: str) -> PatternFill | None:
+    """Couleur d'une note de commentaire NPS (0-6 detracteur ... 9-10 promoteur)."""
+    v = parse_number(note)
+    if v is None:
+        return None
+    if v >= 9:
+        return PatternFill("solid", fgColor="C6EFCE")   # promoteur / vert
+    if v >= 7:
+        return PatternFill("solid", fgColor="FFEB9C")   # passif / jaune
+    return PatternFill("solid", fgColor="FFC7CE")       # detracteur / rouge
+
+
+def _style_cell(ws, r, c, value, *, bold=False, fill=None, align=_CENTER,
+                font_color=None, number=False):
+    cell = ws.cell(row=r, column=c, value=value)
+    cell.border = _BORDER
+    cell.alignment = align
+    f = Font(bold=bold, color=font_color or "000000", size=10)
+    cell.font = f
+    if fill:
+        cell.fill = fill
+    return cell
+
+
+def build_hourly_workbook(snap: ScopeSnapshot, when: dt.datetime) -> Path:
+    """Maquette 'mise a jour horaire' : NPS global + NPS par agent."""
+    if not HAS_OPENPYXL:
+        raise RuntimeError("openpyxl non installe (py -m pip install openpyxl).")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "MAJ NPS"
+    ws.sheet_view.showGridLines = False
+
+    cols = ["Agent (Nom Prenom)", "Vague", "Score NPS", "CSAT", "CSAT Agent",
+            "Taux resolution", "Nb participations"]
+    ncol = len(cols)
+
+    # Titre
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncol)
+    t = ws.cell(row=1, column=1,
+                value=f"Mise a jour NPS  -  {when:%d/%m/%Y  %H:%M}  (Rabat)")
+    t.font = _TITLE_FONT
+    t.alignment = _LEFT
+
+    # Bandeau NPS global
+    ws.merge_cells(start_row=2, start_column=1, end_row=2, end_column=ncol)
+    g = ws.cell(row=2, column=1,
+                value=f"NPS GLOBAL (jour en cours) : "
+                      f"{_fmt(snap.nps_global)}   |   Agents : {len(snap.agents)}"
+                      f"   |   Commentaires : {len(snap.comments)}")
+    g.font = Font(bold=True, size=12, color="1F4E78")
+    g.fill = _SUB_FILL
+    g.alignment = _LEFT
+
+    # Entetes tableau
+    hr = 4
+    for j, name in enumerate(cols, start=1):
+        _style_cell(ws, hr, j, name, bold=True, fill=_HDR_FILL,
+                    font_color="FFFFFF")
+
+    # Lignes agents (triees par NPS desc, None en bas)
+    agents = sorted(snap.agents,
+                    key=lambda a: (a.score_nps is None, -(a.score_nps or 0)))
+    r = hr + 1
+    for a in agents:
+        _style_cell(ws, r, 1, DIRECTORY.name(a.ldap), align=_LEFT)
+        _style_cell(ws, r, 2, DIRECTORY.wave(a.ldap))
+        c3 = _style_cell(ws, r, 3, _num(a.score_nps))
+        if (f := _nps_fill(a.score_nps)):
+            c3.fill = f
+        _style_cell(ws, r, 4, _num(a.csat))
+        _style_cell(ws, r, 5, _num(a.csat_agent))
+        _style_cell(ws, r, 6, _pct(a.taux_resolution))
+        _style_cell(ws, r, 7, _num(a.nb_participations))
+        r += 1
+
+    _autosize(ws, ncol, widths=[26, 8, 12, 10, 12, 16, 16])
+    last_row = r - 1
+
+    # --- Bloc commentaires (si presents) ---------------------------------
+    if snap.comments:
+        r += 1
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=ncol)
+        ch = ws.cell(row=r, column=1,
+                     value=f"Commentaires clients ({len(snap.comments)})")
+        ch.font = Font(bold=True, size=12, color="1F4E78")
+        ch.fill = _SUB_FILL
+        ch.alignment = _LEFT
+        r += 1
+        ccols = ["Note", "Agent", "Magasin", "Region", "Quand", "Commentaire"]
+        for j, name in enumerate(ccols, start=1):
+            _style_cell(ws, r, j, name, bold=True, fill=_HDR_FILL,
+                        font_color="FFFFFF")
+        r += 1
+        for c in snap.comments:
+            cell = _style_cell(ws, r, 1, c.note)
+            if (f := _comment_note_fill(c.note)):
+                cell.fill = f
+            _style_cell(ws, r, 2, c.agent_nom or c.agent_ldap, align=_LEFT)
+            _style_cell(ws, r, 3, c.magasin, align=_LEFT)
+            _style_cell(ws, r, 4, c.region, align=_LEFT)
+            _style_cell(ws, r, 5, c.anciennete, align=_LEFT)
+            _style_cell(ws, r, 6, c.texte, align=_LEFT)
+            r += 1
+        # Largeurs adaptees si colonnes commentaires plus larges.
+        for j, w in enumerate([8, 24, 18, 14, 16, 80], start=1):
+            cur = ws.column_dimensions[get_column_letter(j)].width or 0
+            if w > cur:
+                ws.column_dimensions[get_column_letter(j)].width = w
+        last_row = r - 1
+
+    ws.print_area = f"A1:{get_column_letter(ncol)}{last_row}"
+    path = Path(CFG.out_dir) / f"MAJ_NPS_{when:%Y%m%d_%H%M}.xlsx"
+    wb.save(path)
+    log.info("Maquette horaire enregistree : %s", path)
+    return path
+
+
+def build_morning_workbook(snaps: list[ScopeSnapshot],
+                           when: dt.datetime) -> Path:
+    """Maquette 'rapport matinal' : J-1 / MTD / Semaine x Global+Waves + agents."""
+    if not HAS_OPENPYXL:
+        raise RuntimeError("openpyxl non installe (py -m pip install openpyxl).")
+    wb = openpyxl.Workbook()
+
+    # ---- Feuille SYNTHESE (NPS par vague et periode) ---------------------
+    ws = wb.active
+    ws.title = "Synthese"
+    ws.sheet_view.showGridLines = False
+    periods = _ordered_periods(snaps)
+    scopes = _ordered_scopes(snaps)
+    ncol = 1 + len(periods)
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncol)
+    t = ws.cell(row=1, column=1,
+                value=f"Rapport NPS matinal  -  {when:%A %d/%m/%Y}  (Rabat)")
+    t.font = _TITLE_FONT
+    t.alignment = _LEFT
+
+    hr = 3
+    _style_cell(ws, hr, 1, "Perimetre / Periode", bold=True, fill=_HDR_FILL,
+                font_color="FFFFFF", align=_LEFT)
+    for j, p in enumerate(periods, start=2):
+        _style_cell(ws, hr, j, p, bold=True, fill=_HDR_FILL, font_color="FFFFFF")
+
+    index = {(s.scope, s.period): s for s in snaps}
+    r = hr + 1
+    for scope in scopes:
+        _style_cell(ws, r, 1, scope, bold=True, fill=_WAVE_FILL, align=_LEFT)
+        for j, p in enumerate(periods, start=2):
+            s = index.get((scope, p))
+            val = s.nps_global if s else None
+            cell = _style_cell(ws, r, j, _num(val))
+            if (f := _nps_fill(val)):
+                cell.fill = f
+        r += 1
+    _autosize(ws, ncol, widths=[20] + [16] * len(periods))
+    ws.print_area = f"A1:{get_column_letter(ncol)}{r-1}"
+
+    # ---- Une feuille "detail agents" par (scope) -------------------------
+    cols = ["Agent (Nom Prenom)", "Vague", "Score NPS", "CSAT", "CSAT Agent",
+            "Taux resolution", "Nb participations", "Periode"]
+    detail = wb.create_sheet("Detail agents")
+    detail.sheet_view.showGridLines = False
+    detail.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(cols))
+    dt_title = detail.cell(row=1, column=1,
+                           value="Detail NPS par agent (toutes vagues / periodes)")
+    dt_title.font = _TITLE_FONT
+    for j, name in enumerate(cols, start=1):
+        _style_cell(detail, 3, j, name, bold=True, fill=_HDR_FILL,
+                    font_color="FFFFFF")
+    rr = 4
+    for s in snaps:
+        if not s.agents:
+            continue
+        detail.merge_cells(start_row=rr, start_column=1,
+                           end_row=rr, end_column=len(cols))
+        band = detail.cell(row=rr, column=1,
+                           value=f"{s.scope}  |  {s.period}  |  NPS global = "
+                                 f"{_fmt(s.nps_global)}  |  {len(s.agents)} agents")
+        band.font = Font(bold=True, color="1F4E78")
+        band.fill = _SUB_FILL
+        rr += 1
+        for a in sorted(s.agents,
+                        key=lambda x: (x.score_nps is None, -(x.score_nps or 0))):
+            _style_cell(detail, rr, 1, DIRECTORY.name(a.ldap), align=_LEFT)
+            _style_cell(detail, rr, 2, DIRECTORY.wave(a.ldap))
+            c3 = _style_cell(detail, rr, 3, _num(a.score_nps))
+            if (f := _nps_fill(a.score_nps)):
+                c3.fill = f
+            _style_cell(detail, rr, 4, _num(a.csat))
+            _style_cell(detail, rr, 5, _num(a.csat_agent))
+            _style_cell(detail, rr, 6, _pct(a.taux_resolution))
+            _style_cell(detail, rr, 7, _num(a.nb_participations))
+            _style_cell(detail, rr, 8, s.period)
+            rr += 1
+        rr += 1
+    _autosize(detail, len(cols), widths=[26, 8, 12, 10, 12, 16, 16, 12])
+
+    # ---- Feuille commentaires (retours clients) --------------------------
+    all_comments = [c for s in snaps for c in s.comments]
+    if all_comments:
+        cw = wb.create_sheet("Retours clients")
+        cw.sheet_view.showGridLines = False
+        ccols = ["Note", "Agent", "Magasin", "Region", "Quand", "Commentaire"]
+        cw.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(ccols))
+        cw.cell(row=1, column=1, value="Retours clients").font = _TITLE_FONT
+        for j, name in enumerate(ccols, start=1):
+            _style_cell(cw, 3, j, name, bold=True, fill=_HDR_FILL,
+                        font_color="FFFFFF")
+        cr = 4
+        seen = set()
+        for c in all_comments:
+            key = (c.texte or "")[:60]
+            if key in seen:
+                continue
+            seen.add(key)
+            cell = _style_cell(cw, cr, 1, c.note)
+            if (f := _comment_note_fill(c.note)):
+                cell.fill = f
+            _style_cell(cw, cr, 2, c.agent_nom or c.agent_ldap, align=_LEFT)
+            _style_cell(cw, cr, 3, c.magasin, align=_LEFT)
+            _style_cell(cw, cr, 4, c.region, align=_LEFT)
+            _style_cell(cw, cr, 5, c.anciennete, align=_LEFT)
+            _style_cell(cw, cr, 6, c.texte, align=_LEFT)
+            cr += 1
+        _autosize(cw, len(ccols), widths=[8, 24, 18, 14, 16, 70])
+
+    path = Path(CFG.out_dir) / f"Rapport_matinal_{when:%Y%m%d}.xlsx"
+    wb.save(path)
+    log.info("Maquette matinale enregistree : %s", path)
+    return path
+
+
+# --- helpers de formatage ---------------------------------------------------
+def _fmt(v: float | None) -> str:
+    return "n/d" if v is None else (str(int(v)) if float(v).is_integer()
+                                    else f"{v:.1f}")
+
+
+def _num(v: float | None):
+    if v is None:
+        return ""
+    return int(v) if float(v).is_integer() else round(v, 2)
+
+
+def _pct(v: float | None) -> str:
+    return "" if v is None else f"{int(v)}%" if float(v).is_integer() else f"{v:.0f}%"
+
+
+def _autosize(ws, ncol: int, widths: list[int]) -> None:
+    for j in range(1, ncol + 1):
+        w = widths[j - 1] if j - 1 < len(widths) else 14
+        ws.column_dimensions[get_column_letter(j)].width = w
+
+
+def _ordered_periods(snaps: list[ScopeSnapshot]) -> list[str]:
+    order = ["J-1", "MTD", "Semaine"]
+    present = {s.period for s in snaps}
+    return [p for p in order if p in present] + \
+           [p for p in present if p not in order]
+
+
+def _ordered_scopes(snaps: list[ScopeSnapshot]) -> list[str]:
+    order = ["Global", "Wave 1", "Wave 2", "Wave 3"]
+    present = {s.scope for s in snaps}
+    return [p for p in order if p in present] + \
+           [p for p in present if p not in order]
+
+
+# ===========================================================================
+#  EXPORT XLSX -> IMAGE (capture)
+# ===========================================================================
+def export_xlsx_to_images(xlsx_path: Path) -> list[Path]:
+    """
+    Convertit chaque zone d'impression de chaque feuille en PNG.
+    1) via excel2img (Excel COM) -> rendu 'Excel' fidele (Windows + Excel).
+    2) sinon fallback : rendu HTML via Playwright (toujours dispo ici).
+    """
+    images: list[Path] = []
+    # --- Tentative excel2img ---
+    try:
+        import excel2img  # type: ignore
+        wb = openpyxl.load_workbook(xlsx_path)
+        for sheet in wb.sheetnames:
+            ws = wb[sheet]
+            rng = ws.print_area or _used_range(ws)
+            out = xlsx_path.with_name(f"{xlsx_path.stem}__{_safe(sheet)}.png")
+            try:
+                excel2img.export_img(str(xlsx_path), str(out), sheet, rng)
+                if out.exists():
+                    images.append(out)
+            except Exception as e:  # noqa: BLE001
+                log.debug("excel2img feuille %s echoue: %s", sheet, e)
+        if images:
+            log.info("Images Excel generees : %s", [p.name for p in images])
+            return images
+    except Exception as e:  # noqa: BLE001
+        log.info("excel2img indisponible (%s) -> fallback HTML.", e)
+
+    # --- Fallback HTML -> PNG ---
+    try:
+        images = _xlsx_to_png_via_html(xlsx_path)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Fallback HTML echoue: %s", e)
+    return images
+
+
+def _used_range(ws) -> str:
+    return f"A1:{get_column_letter(ws.max_column)}{ws.max_row}"
+
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", name)
+
+
+def _xlsx_to_png_via_html(xlsx_path: Path) -> list[Path]:
+    """Rend le classeur en HTML stylise puis screenshot via Playwright."""
+    if not HAS_PLAYWRIGHT:
+        raise RuntimeError("Playwright requis pour le fallback image.")
+    wb = openpyxl.load_workbook(xlsx_path)
+    images: list[Path] = []
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        page = browser.new_page(viewport={"width": 1400, "height": 900},
+                                device_scale_factor=2)
+        for sheet in wb.sheetnames:
+            ws = wb[sheet]
+            html = _sheet_to_html(ws)
+            page.set_content(html, wait_until="networkidle")
+            out = xlsx_path.with_name(f"{xlsx_path.stem}__{_safe(sheet)}.png")
+            try:
+                page.locator("table").first.screenshot(path=str(out))
+            except Exception:
+                page.screenshot(path=str(out), full_page=True)
+            if out.exists():
+                images.append(out)
+        browser.close()
+    log.info("Images (HTML) generees : %s", [p.name for p in images])
+    return images
+
+
+def _sheet_to_html(ws) -> str:
+    rows_html = []
+    for row in ws.iter_rows():
+        cells = []
+        for cell in row:
+            v = "" if cell.value is None else str(cell.value)
+            bold = "font-weight:700;" if (cell.font and cell.font.bold) else ""
+            bg = ""
+            try:
+                if cell.fill and cell.fill.fgColor and cell.fill.fgColor.rgb \
+                        and cell.fill.fgColor.rgb not in ("00000000", None):
+                    rgb = str(cell.fill.fgColor.rgb)[-6:]
+                    bg = f"background:#{rgb};"
+            except Exception:
+                pass
+            color = ""
+            try:
+                if cell.font and cell.font.color and cell.font.color.rgb:
+                    c = str(cell.font.color.rgb)[-6:]
+                    if c and c != "000000":
+                        color = f"color:#{c};"
+            except Exception:
+                pass
+            cells.append(
+                f'<td style="border:1px solid #ccc;padding:4px 8px;'
+                f'{bold}{bg}{color}white-space:nowrap;font-size:13px;">{v}</td>'
+            )
+        rows_html.append("<tr>" + "".join(cells) + "</tr>")
+    return (
+        "<html><head><meta charset='utf-8'><style>"
+        "body{font-family:Calibri,Arial,sans-serif;margin:16px;background:#fff;}"
+        "table{border-collapse:collapse;}"
+        "</style></head><body><table>"
+        + "".join(rows_html) + "</table></body></html>"
+    )
+
+
+# ===========================================================================
+#  ONETEAM : presse-papier + envoi
+# ===========================================================================
+def copy_image_to_clipboard(png_path: Path) -> bool:
+    """Copie une image PNG dans le presse-papier Windows (format DIB)."""
+    try:
+        from PIL import Image  # type: ignore
+        import win32clipboard  # type: ignore
+        import io
+        img = Image.open(png_path).convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, "BMP")
+        data = buf.getvalue()[14:]  # retire l'entete BMP -> DIB
+        buf.close()
+        win32clipboard.OpenClipboard()
+        win32clipboard.EmptyClipboard()
+        win32clipboard.SetClipboardData(win32clipboard.CF_DIB, data)
+        win32clipboard.CloseClipboard()
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.warning("Copie image presse-papier echouee: %s", e)
+        return False
+
+
+def send_to_oneteam(images: list[Path], caption: str) -> None:
+    """
+    Poste la/les capture(s) dans Oneteam.
+      - autosend=True : focalise la fenetre Oneteam, colle l'image (Ctrl+V),
+        Entree. (Gardez le canal 'NPS Daily' ouvert.)
+      - sinon : copie l'image au presse-papier + notification, collage manuel.
+    """
+    if not images:
+        log.warning("Aucune image a envoyer a Oneteam.")
+        return
+    main_img = images[0]
+
+    copied = copy_image_to_clipboard(main_img)
+    log.info("Capture prete : %s  (canal cible: %s)",
+             main_img, CFG.oneteam_channel)
+
+    if not CFG.oneteam_autosend:
+        _notify("NPS Daily pret",
+                f"Collez (Ctrl+V) dans Oneteam / {CFG.oneteam_channel}.")
+        log.info("AUTOSEND desactive -> collez manuellement (Ctrl+V).")
+        return
+
+    if not copied:
+        log.warning("Image non copiee -> envoi auto annule.")
+        return
+
+    try:
+        import pyautogui  # type: ignore
+        pyautogui.FAILSAFE = True
+        focused = _focus_oneteam_window()
+        if not focused:
+            log.warning("Fenetre Oneteam non trouvee -> collage manuel requis.")
+            _notify("NPS Daily",
+                    "Fenetre Oneteam introuvable. Collez manuellement (Ctrl+V).")
+            return
+        time.sleep(CFG.oneteam_focus_pause)
+        # Clic dans la zone de saisie (bas de fenetre) : on approxime au centre-bas.
+        try:
+            import pygetwindow as gw  # type: ignore
+            wins = [w for w in gw.getAllWindows()
+                    if CFG.oneteam_window_title.lower() in (w.title or "").lower()]
+            if wins:
+                w = wins[0]
+                pyautogui.click(w.left + w.width // 2,
+                                w.top + int(w.height * 0.92))
+                time.sleep(0.4)
+        except Exception:
+            pass
+        pyautogui.hotkey("ctrl", "v")
+        time.sleep(1.4)   # laisser l'upload de l'image se faire
+        pyautogui.press("enter")
+        log.info("Capture envoyee dans Oneteam (%s).", CFG.oneteam_channel)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Envoi auto Oneteam echoue (%s) -> collage manuel.", e)
+        _notify("NPS Daily",
+                "Envoi auto KO. Collez manuellement (Ctrl+V) dans Oneteam.")
+
+
+def _focus_oneteam_window() -> bool:
+    try:
+        import pygetwindow as gw  # type: ignore
+        wins = [w for w in gw.getAllWindows()
+                if CFG.oneteam_window_title.lower() in (w.title or "").lower()]
+        if not wins:
+            return False
+        w = wins[0]
+        try:
+            if w.isMinimized:
+                w.restore()
+        except Exception:
+            pass
+        w.activate()
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.debug("focus Oneteam: %s", e)
+        return False
+
+
+def _notify(title: str, msg: str) -> None:
+    try:
+        from win10toast import ToastNotifier  # type: ignore
+        ToastNotifier().show_toast(title, msg, duration=6, threaded=True)
+    except Exception:
+        log.info("[NOTIF] %s - %s", title, msg)
+
+
+# ===========================================================================
+#  ORCHESTRATION
+# ===========================================================================
+def run_hourly_update(dash: QualtricsDashboard) -> None:
+    when = now_tz()
+    log.info("##### MISE A JOUR HORAIRE %s #####", when.strftime("%H:%M"))
+    snap = dash.snapshot(
+        scope="Global",
+        period_label=CFG.date_label_today,
+        period_name="Aujourd'hui",
+        saved_filter=CFG.saved_filter_global,
+        with_comments=True,
+    )
+    xlsx = build_hourly_workbook(snap, when)
+    images = export_xlsx_to_images(xlsx)
+    caption = (f"MAJ NPS {when:%H:%M} | Global={_fmt(snap.nps_global)} "
+               f"| {len(snap.agents)} agents | {len(snap.comments)} commentaires")
+    send_to_oneteam(images, caption)
+
+
+def run_morning_report(dash: QualtricsDashboard) -> None:
+    when = now_tz()
+    log.info("##### RAPPORT MATINAL %s #####", when.strftime("%d/%m %H:%M"))
+    periods = [
+        ("J-1", CFG.date_label_yesterday),
+        ("MTD", CFG.date_label_mtd),
+        ("Semaine", CFG.date_label_week),
+    ]
+    scopes = [("Global", CFG.saved_filter_global)]
+    scopes += [(name, filt) for name, filt in CFG.saved_filters_waves.items()]
+
+    snaps: list[ScopeSnapshot] = []
+    for period_name, period_label in periods:
+        for scope_name, saved_filter in scopes:
+            with_comments = (period_name == "J-1" and scope_name == "Global")
+            try:
+                snaps.append(dash.snapshot(
+                    scope=scope_name,
+                    period_label=period_label,
+                    period_name=period_name,
+                    saved_filter=saved_filter,
+                    with_comments=with_comments,
+                ))
+            except Exception as e:  # noqa: BLE001
+                log.error("Snapshot %s/%s KO: %s", scope_name, period_name, e)
+                snaps.append(ScopeSnapshot(scope_name, period_name, None))
+
+    xlsx = build_morning_workbook(snaps, when)
+    images = export_xlsx_to_images(xlsx)
+    caption = f"Rapport NPS matinal {when:%d/%m} (J-1 / MTD / Semaine)"
+    send_to_oneteam(images, caption)
+
+
+# ===========================================================================
+#  SCHEDULER INTERNE
+# ===========================================================================
+def main_loop() -> None:
+    dash = QualtricsDashboard(CFG)
+    dash.start()
+    log.info("Scheduler demarre. Rapport matinal a %02d:%02d, "
+             "MAJ horaires %02d:00 -> %02d:00 (Rabat).",
+             CFG.morning_hour, CFG.morning_minute,
+             CFG.hourly_start, CFG.hourly_end)
+
+    done_morning_on: dt.date | None = None
+    done_hour_key: tuple[dt.date, int] | None = None
+
+    try:
+        while True:
+            now = now_tz()
+            today = now.date()
+
+            # --- Rapport matinal (1x / jour) ---
+            if (now.hour == CFG.morning_hour and now.minute >= CFG.morning_minute
+                    and done_morning_on != today):
+                try:
+                    run_morning_report(dash)
+                except Exception:
+                    log.error("Rapport matinal en erreur:\n%s",
+                              traceback.format_exc())
+                finally:
+                    done_morning_on = today
+
+            # --- MAJ horaire (a chaque heure pleine 08->19) ---
+            if (CFG.hourly_start <= now.hour <= CFG.hourly_end
+                    and now.minute < 5
+                    and done_hour_key != (today, now.hour)):
+                try:
+                    run_hourly_update(dash)
+                except Exception:
+                    log.error("MAJ horaire en erreur:\n%s",
+                              traceback.format_exc())
+                finally:
+                    done_hour_key = (today, now.hour)
+
+            time.sleep(CFG.poll_seconds)
+    except KeyboardInterrupt:
+        log.info("Arret demande (Ctrl+C).")
+    finally:
+        dash.stop()
+
+
+# ===========================================================================
+#  CLI
+# ===========================================================================
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Robot NPS -> Oneteam")
+    ap.add_argument("--run", action="store_true",
+                    help="Lance le scheduler persistant (production).")
+    ap.add_argument("--once-hourly", action="store_true",
+                    help="Fait une seule mise a jour horaire puis quitte.")
+    ap.add_argument("--once-morning", action="store_true",
+                    help="Fait un seul rapport matinal puis quitte.")
+    ap.add_argument("--inspect", action="store_true",
+                    help="Mode calibrage : affiche ce qui est detecte.")
+    ap.add_argument("--no-autosend", action="store_true",
+                    help="N'envoie pas auto dans Oneteam (copie presse-papier).")
+    args = ap.parse_args()
+
+    if args.no_autosend:
+        CFG.oneteam_autosend = False
+
+    if not (args.run or args.once_hourly or args.once_morning or args.inspect):
+        ap.print_help()
+        return 0
+
+    if args.run:
+        main_loop()
+        return 0
+
+    # Modes "one-shot" : on ouvre, on fait, on ferme.
+    dash = QualtricsDashboard(CFG)
+    dash.start()
+    try:
+        if args.inspect:
+            dash.inspect()
+        if args.once_morning:
+            run_morning_report(dash)
+        if args.once_hourly:
+            run_hourly_update(dash)
+    finally:
+        if args.inspect:
+            input("\n[INSPECTION] Verifiez la fenetre puis Entree pour fermer...")
+        dash.stop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

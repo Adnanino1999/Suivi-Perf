@@ -1,0 +1,10 @@
+ldap,nom,prenom,wave
+10228117,Nom1,Prenom1,1
+10228119,Nom2,Prenom2,1
+10229034,Nom3,Prenom3,2
+10229443,Nom4,Prenom4,3
+# Modele d'annuaire agents (donnees fictives).
+# 1) Copiez ce fichier en "agents.csv" dans le meme dossier.
+# 2) Remplacez les lignes par vos agents reels : ldap, nom, prenom, wave.
+# 3) agents.csv est ignore par Git (il contient des donnees personnelles)
+#    et reste uniquement en local sur votre PC.

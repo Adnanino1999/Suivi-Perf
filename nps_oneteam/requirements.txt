@@ -1,0 +1,18 @@
+# === Robot NPS -> Oneteam : dependances ===
+# Installez avec :  py -m pip install -r requirements.txt
+#              puis :  py -m playwright install chromium
+
+# -- Multi-plateforme --
+playwright>=1.40
+openpyxl>=3.1
+Pillow>=10.0
+
+# -- Windows uniquement (export image Excel + envoi Oneteam) --
+# Rendu "Excel" fidele de la capture (necessite Microsoft Excel installe) :
+excel2img>=1.1 ; platform_system == "Windows"
+# Presse-papier image + automatisation fenetre :
+pywin32>=306 ; platform_system == "Windows"
+pyautogui>=0.9.54 ; platform_system == "Windows"
+pygetwindow>=0.0.9 ; platform_system == "Windows"
+# Notifications Windows (optionnel) :
+win10toast>=0.9 ; platform_system == "Windows"
