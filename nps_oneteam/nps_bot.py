@@ -1381,6 +1381,22 @@ class QualtricsDashboard:
             "button[aria-haspopup='menu']",
             "button[aria-label*='Menu' i]",
         ]
+
+        def menu_open(btn) -> bool:
+            # Menu ouvert = bouton aria-expanded=true OU listbox/menu visible.
+            try:
+                if (btn.get_attribute("aria-expanded") or "") == "true":
+                    return True
+            except Exception:
+                pass
+            try:
+                lb = self.page.locator("[role='listbox'], [role='menu']").first
+                if lb.is_visible(timeout=400):
+                    return True
+            except Exception:
+                pass
+            return menu_ok()
+
         try:
             card.scroll_into_view_if_needed(timeout=2000)
             card.hover(timeout=1200)
@@ -1406,12 +1422,67 @@ class QualtricsDashboard:
                         continue
                 if not clicked:
                     continue
-                if menu_ok():
+                time.sleep(0.35)
+                if menu_open(el):
                     return True
                 try:
                     self.page.keyboard.press("Escape")
                 except Exception:
                     pass
+        return False
+
+    def _dump_menu_options(self) -> None:
+        """Log les libelles visibles du menu '...' ouvert (listbox/menu)."""
+        try:
+            opts = self.page.evaluate(
+                r"""() => {
+                  const out=[];
+                  document.querySelectorAll(
+                    "[role=option],[role=menuitem],[role=listbox] *,[role=menu] *"
+                  ).forEach(e=>{
+                    if (e.children.length) return;
+                    const t=(e.textContent||'').trim();
+                    const r=e.getBoundingClientRect();
+                    if (t && t.length<70 && r.width>0 && r.height>0) out.push(t);
+                  });
+                  return [...new Set(out)].slice(0,30);
+                }""")
+            log.info("  [0] options du menu '...' : %s", " | ".join(opts))
+        except Exception as e:  # noqa: BLE001
+            log.debug("dump menu options: %s", e)
+
+    def _click_record_option(self) -> bool:
+        """Clique l'option 'Afficher l'enregistrement complet' du menu ouvert."""
+        pats = [SELECTORS["comment_full_record_text"],
+                "enregistrement complet", "registre complet",
+                "enregistrement", "complet"]
+        # role=option / menuitem
+        for role in ("option", "menuitem"):
+            for pat in pats:
+                try:
+                    opt = self.page.get_by_role(
+                        role, name=re.compile(re.escape(pat), re.I))
+                    for k in range(min(opt.count(), 6)):
+                        el = opt.nth(k)
+                        if el.is_visible(timeout=400):
+                            el.click(timeout=1200)
+                            return True
+                except Exception:
+                    continue
+        # texte visible
+        for pat in pats:
+            try:
+                loc = self.page.get_by_text(re.compile(pat, re.I))
+                for k in range(min(loc.count(), 8)):
+                    el = loc.nth(k)
+                    try:
+                        if el.is_visible(timeout=300):
+                            el.click(timeout=1000)
+                            return True
+                    except Exception:
+                        continue
+            except Exception:
+                continue
         return False
 
     def _dump_comment_card(self, card) -> None:
@@ -1459,9 +1530,11 @@ class QualtricsDashboard:
                     log.info("  [%d] menu '...' de la carte non trouve.", i)
                     continue
                 ok_open += 1
-                time.sleep(0.3)
-                if not self._click_text(SELECTORS["comment_full_record_text"]):
-                    log.info("  [%d] 'Afficher l'enregistrement complet' non trouve.",
+                if i == 0:
+                    self._dump_menu_options()
+                time.sleep(0.2)
+                if not self._click_record_option():
+                    log.info("  [%d] option 'enregistrement complet' non trouvee.",
                              i)
                     self.page.keyboard.press("Escape")
                     continue
