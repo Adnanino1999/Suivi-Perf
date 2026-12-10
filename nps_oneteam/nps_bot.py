@@ -1311,7 +1311,11 @@ class QualtricsDashboard:
                                       deep_limit: int) -> None:
         """Ouvre 'Afficher l'enregistrement complet' pour les 1ers commentaires."""
         cards = self._comment_cards(container)
-        for i in range(min(len(cards), deep_limit, len(comments))):
+        total = min(len(cards), deep_limit, len(comments))
+        log.info("Enrichissement commentaires : %d carte(s) (cards detectees=%d).",
+                 total, len(cards))
+        ok_open = ok_record = ok_agent = 0
+        for i in range(total):
             try:
                 card = cards[i]
                 try:
@@ -1334,21 +1338,40 @@ class QualtricsDashboard:
                     except Exception:
                         continue
                 if not opened:
+                    log.info("  [%d] menu '...' de la carte non trouve.", i)
                     continue
+                ok_open += 1
                 time.sleep(0.4)
                 if not self._click_text(SELECTORS["comment_full_record_text"]):
+                    log.info("  [%d] 'Afficher l'enregistrement complet' non trouve.",
+                             i)
                     self.page.keyboard.press("Escape")
                     continue
                 time.sleep(0.6)
                 record = self._read_registre_complet()
+                if record:
+                    ok_record += 1
+                if i == 0 and record:
+                    sample = " | ".join(
+                        f"{k}={str(v)[:24]}" for k, v in list(record.items())[:20])
+                    log.info("  [0] registre complet (%d champs) : %s",
+                             len(record), sample)
+                before = getattr(comments[i], "agent_nom", "") or ""
                 self._apply_record(comments[i], record)
+                after = getattr(comments[i], "agent_nom", "") or ""
+                if after and after != before:
+                    ok_agent += 1
+                elif not after:
+                    log.info("  [%d] agent non identifie dans le registre.", i)
                 self._close_full_record()
             except Exception as e:  # noqa: BLE001
-                log.debug("enrichissement commentaire %d: %s", i, e)
+                log.info("  [%d] erreur enrichissement: %s", i, e)
                 try:
                     self.page.keyboard.press("Escape")
                 except Exception:
                     pass
+        log.info("Enrichissement termine : menu ouvert=%d, registre lu=%d, "
+                 "agent identifie=%d.", ok_open, ok_record, ok_agent)
 
     def _read_registre_complet(self) -> dict[str, str]:
         """Lit la modale 'Registre complet' en dict {label: valeur}."""
@@ -1436,6 +1459,10 @@ class QualtricsDashboard:
         log.info("---- Snapshot scope=%s periode=%s ----", scope, period_name)
         self.select_saved_filter(saved_filter)
         self.set_date_period(period_label)
+        # Les widgets (tableau agents notamment) sont en lazy-load : il faut
+        # defiler la page APRES l'application des filtres pour les rendre,
+        # sinon le tableau collaborateur reste vide (agents=0).
+        self.reveal_widgets()
         nps = self.read_global_nps()
         agents = self.read_agents()
         comments = self.read_comments() if with_comments else []
