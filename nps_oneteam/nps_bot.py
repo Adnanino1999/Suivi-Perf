@@ -1349,6 +1349,89 @@ class QualtricsDashboard:
             out.append(CommentRow("", "", "", "", line))
         return out
 
+    def _open_comment_menu(self, card) -> bool:
+        """Ouvre le menu '...' d'une carte commentaire.
+
+        Essaie de nombreux declencheurs (bouton, kebab, icone) dans la carte
+        PUIS dans son parent (le '...' est parfois un frere), et valide que le
+        menu ouvert contient bien 'Afficher l'enregistrement complet'.
+        """
+        full = SELECTORS["comment_full_record_text"]
+
+        def menu_ok() -> bool:
+            try:
+                return self.page.get_by_text(full, exact=False).first.is_visible(
+                    timeout=700)
+            except Exception:
+                return False
+
+        selectors = [
+            "button[aria-haspopup]", "[aria-haspopup='menu']",
+            "[aria-haspopup='true']",
+            "button[aria-label*='option' i]", "button[aria-label*='menu' i]",
+            "button[aria-label*='action' i]", "button[aria-label*='plus' i]",
+            "button[aria-label*='more' i]", "button[title*='option' i]",
+            "[class*='kebab']", "[class*='ellipsis']", "[class*='overflow']",
+            "[class*='menu-trigger']", "[class*='actions'] button",
+            "[class*='action'] button", "[class*='option'] button",
+            "button[class*='menu']", "button[class*='more']",
+            "button[class*='option']", "button[class*='icon']",
+            "button", "[role='button']", "a[role='button']",
+        ]
+        # 1) survol pour reveler les actions, puis essais dans la carte.
+        for scope_getter in (lambda: card,
+                             lambda: card.locator("xpath=..")):
+            try:
+                scope = scope_getter()
+            except Exception:
+                continue
+            try:
+                card.scroll_into_view_if_needed(timeout=2000)
+                card.hover(timeout=1500)
+            except Exception:
+                pass
+            time.sleep(0.2)
+            for sel in selectors:
+                try:
+                    loc = scope.locator(sel)
+                    cnt = loc.count()
+                except Exception:
+                    continue
+                for j in range(min(cnt, 5)):
+                    el = loc.nth(j)
+                    try:
+                        el.scroll_into_view_if_needed(timeout=700)
+                        el.click(timeout=1000)
+                    except Exception:
+                        continue
+                    if menu_ok():
+                        return True
+                    try:
+                        self.page.keyboard.press("Escape")
+                    except Exception:
+                        pass
+        return False
+
+    def _dump_comment_card(self, card) -> None:
+        """Ecrit le HTML de la 1re carte commentaire (+ parent) pour diagnostic."""
+        def outer(expr: str) -> str:
+            try:
+                h = card.evaluate(expr) or ""
+            except Exception:
+                h = ""
+            return h[:8000] + ("...[TRONQUE]" if len(h) > 8000 else "")
+
+        html = outer("e => e.outerHTML")
+        parent = outer("e => e.parentElement ? e.parentElement.outerHTML : ''")
+        path = Path(CFG.out_dir) / "comment_card_dump.html"
+        try:
+            path.write_text("<!-- ===== CARTE ===== -->\n" + html +
+                            "\n\n<!-- ===== PARENT ===== -->\n" + parent,
+                            encoding="utf-8")
+            log.info("  [0] HTML carte commentaire dumpe : %s", path)
+        except Exception as e:  # noqa: BLE001
+            log.debug("dump carte commentaire: %s", e)
+
     def _enrich_comments_with_records(self, container, comments: list[CommentRow],
                                       deep_limit: int) -> None:
         """Ouvre 'Afficher l'enregistrement complet' pour les 1ers commentaires."""
@@ -1365,25 +1448,16 @@ class QualtricsDashboard:
                     card.hover(timeout=2000)
                 except Exception:
                     pass
-                # "..." de la carte
-                opened = False
-                for loc in [
-                    card.get_by_role("button",
-                                     name=re.compile("option|more|\\.\\.\\.", re.I)),
-                    card.locator("button[aria-label], [role='button']"),
-                ]:
-                    try:
-                        if loc.count() > 0:
-                            loc.last.click(timeout=1500)
-                            opened = True
-                            break
-                    except Exception:
-                        continue
+                # "..." de la carte : detection large + verification que le
+                # menu contient bien 'Afficher l'enregistrement complet'.
+                opened = self._open_comment_menu(card)
                 if not opened:
+                    if i == 0:
+                        self._dump_comment_card(card)
                     log.info("  [%d] menu '...' de la carte non trouve.", i)
                     continue
                 ok_open += 1
-                time.sleep(0.4)
+                time.sleep(0.3)
                 if not self._click_text(SELECTORS["comment_full_record_text"]):
                     log.info("  [%d] 'Afficher l'enregistrement complet' non trouve.",
                              i)
