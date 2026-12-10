@@ -561,48 +561,76 @@ class QualtricsDashboard:
         time.sleep(0.4)
 
     def _open_date_pill(self) -> bool:
-        """Ouvre la pilule 'Date' du bandeau de filtres (verifie le popover)."""
-        cands = []
-        try:
-            cands.append(self.page.get_by_role(
-                "button", name=re.compile(r"\bDate\b", re.I)))
-        except Exception:
-            pass
-        try:
-            cands.append(self.page.locator("button, [role='button']")
-                         .filter(has_text=re.compile(r"\bDate\b")))
-        except Exception:
-            pass
-        try:
-            cands.append(self.page.get_by_text("Date", exact=True))
-        except Exception:
-            pass
-        for loc in cands:
+        """Ouvre la pilule 'Date' du bandeau de filtres (avec re-essais).
+
+        L'ouverture est intermittente selon le rendu : on deplie la barre de
+        filtres si besoin, on re-essaie plusieurs fois et on attend le popover
+        en polling plutot qu'un unique court delai.
+        """
+        self._ensure_filters_visible()
+        for attempt in range(3):
+            # Locators reconstruits a chaque essai (evite les refs perimees).
+            cands = []
             try:
-                n = loc.count()
+                cands.append(self.page.get_by_role(
+                    "button", name=re.compile(r"\bDate\b", re.I)))
             except Exception:
-                continue
-            for i in range(min(n, 8)):
+                pass
+            try:
+                cands.append(self.page.locator("button, [role='button']")
+                             .filter(has_text=re.compile(r"\bDate\b")))
+            except Exception:
+                pass
+            try:
+                cands.append(self.page.get_by_text("Date", exact=True))
+            except Exception:
+                pass
+            for loc in cands:
                 try:
-                    el = loc.nth(i)
-                    el.scroll_into_view_if_needed(timeout=2000)
-                    el.click(timeout=2500)
-                    time.sleep(0.5)
-                    if self._date_popover_open():
+                    n = loc.count()
+                except Exception:
+                    continue
+                for i in range(min(n, 8)):
+                    try:
+                        el = loc.nth(i)
+                        el.scroll_into_view_if_needed(timeout=2000)
+                        el.click(timeout=2500)
+                        if self._date_popover_open(timeout_ms=2500):
+                            return True
+                    except Exception:
+                        continue
+            log.debug("Ouverture filtre Date: essai %d echoue.", attempt + 1)
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            self._ensure_filters_visible()
+            time.sleep(1.2)
+        return False
+
+    def _ensure_filters_visible(self) -> None:
+        """Deplie la barre de filtres si elle est masquee ('Afficher les filtres')."""
+        try:
+            show = self.page.get_by_text(re.compile(r"Afficher les filtres"))
+            if show.count() > 0 and show.first.is_visible(timeout=800):
+                show.first.click(timeout=1500)
+                time.sleep(0.6)
+        except Exception:
+            pass
+
+    def _date_popover_open(self, timeout_ms: int = 1500) -> bool:
+        markers = ["Affichage des donn", "Plage de dates", "Retablir au",
+                   "Toute la periode", "Personnaliser le delai"]
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            for lbl in markers:
+                try:
+                    if self.page.get_by_text(lbl, exact=False).first.is_visible(
+                            timeout=300):
                         return True
                 except Exception:
                     continue
-        return False
-
-    def _date_popover_open(self) -> bool:
-        for lbl in ["Affichage des donn", "Plage de dates", "Retablir au",
-                    "Toute la periode", "Personnaliser le delai"]:
-            try:
-                if self.page.get_by_text(lbl, exact=False).first.is_visible(
-                        timeout=700):
-                    return True
-            except Exception:
-                continue
+            time.sleep(0.2)
         return False
 
     def _select_period(self, label: str) -> bool:
