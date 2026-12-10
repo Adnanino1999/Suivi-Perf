@@ -1520,6 +1520,161 @@ class QualtricsDashboard:
         except Exception:
             pass
 
+    def inspect_date(self) -> None:
+        """Diagnostic cible : dump le popover du filtre Date + les cartes jauges.
+
+        Produit reports/date_dump.txt (+ captures) avec le HTML exact du
+        popover Date (ferme puis selecteur deroule) et le detail des cartes
+        'par rapport' de l'en-tete (pour distinguer NPS=36 de Cette annee=32).
+        """
+        log.info("=== INSPECTION FILTRE DATE ===")
+        self.reveal_widgets()
+        lines: list[str] = [f"URL: {self.page.url}", ""]
+
+        # Coller a l'etat horaire (filtre enregistre applique).
+        try:
+            self.select_saved_filter(self.cfg.saved_filter_global)
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"select_saved_filter ERREUR: {e}")
+
+        # --- 1) Cartes jauges de l'en-tete (celles avec "par rapport") -------
+        lines.append("--- CARTES 'par rapport' (jauges d'en-tete) ---")
+        js_cards = r"""() => {
+          const cards=[...document.querySelectorAll('div,section')].filter(el=>{
+            const t=(el.innerText||'');
+            return /par rapport/i.test(t) && t.length<600;
+          }).sort((a,b)=>a.innerText.length-b.innerText.length);
+          const seen=new Set(), out=[];
+          for (const c of cards){
+            const t=(c.innerText||'').replace(/\s+/g,' ').trim();
+            if (seen.has(t)) continue; seen.add(t);
+            const nums=[];
+            c.querySelectorAll('*').forEach(n=>{
+              if (n.children.length) return;
+              const s=(n.textContent||'').trim();
+              if (/^-?\d{1,4}$/.test(s)){
+                const fs=parseFloat(getComputedStyle(n).fontSize)||0;
+                nums.push(s+'@'+Math.round(fs)+'px');
+              }
+            });
+            out.push({text:t.slice(0,180), nums:nums.join(', ')});
+            if (out.length>=12) break;
+          }
+          return out;
+        }"""
+        try:
+            for c in self.page.evaluate(js_cards):
+                lines.append(f"  TXT : {c['text']}")
+                lines.append(f"  NUMS: {c['nums']}")
+                lines.append("")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"gauge dump ERREUR: {e}")
+        lines.append(f"read_global_nps() actuel = {self.read_global_nps()}")
+
+        # --- 2) Ouverture du filtre Date + dump du popover (ferme) -----------
+        lines.append("\n--- POPOVER DATE (ferme) ---")
+        try:
+            self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        time.sleep(0.3)
+        opened = self._open_date_pill()
+        lines.append(f"_open_date_pill() = {opened}")
+        js_popover = r"""() => {
+          function up(el,k){let c=el;for(let i=0;i<k&&c;i++)c=c.parentElement;return c;}
+          let anchor=null;
+          for (const n of document.querySelectorAll('*')){
+            if (n.children.length) continue;
+            if (/Affichage des donn|Plage de dates/i.test(n.textContent||'')){anchor=n;break;}
+          }
+          if(!anchor) return {err:'ancre (Affichage des donnees) introuvable'};
+          const pop=up(anchor,8);
+          const inter=[];
+          pop.querySelectorAll("select,[role=combobox],[role=listbox],"+
+            "[role=option],button,[role=button],input,[class*=elect],"+
+            "[class*=ropdown],[class*=ombo]").forEach(e=>{
+            const r=e.getBoundingClientRect();
+            inter.push({tag:e.tagName.toLowerCase(),
+              role:e.getAttribute('role')||'',
+              cls:(e.className||'').toString().slice(0,70),
+              txt:(e.innerText||e.value||'').replace(/\s+/g,' ').trim().slice(0,45),
+              vis:(r.width>0&&r.height>0)});
+          });
+          let html=pop.outerHTML||'';
+          if(html.length>16000) html=html.slice(0,16000)+'\n...[TRONQUE]';
+          return {inter, html};
+        }"""
+        if opened:
+            try:
+                d = self.page.evaluate(js_popover)
+                if d.get("err"):
+                    lines.append("ERREUR: " + d["err"])
+                else:
+                    lines.append("Elements interactifs du popover :")
+                    for it in d["inter"]:
+                        lines.append(
+                            f"  <{it['tag']}> role={it['role']!r} vis={it['vis']} "
+                            f"txt={it['txt']!r} cls={it['cls']!r}")
+                    lines.append("\n>>> HTML POPOVER :\n" + d["html"])
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"popover dump ERREUR: {e}")
+            try:
+                self.page.screenshot(
+                    path=str(Path(CFG.out_dir) / "date_popover_closed.png"))
+            except Exception:
+                pass
+
+            # --- 3) Derouler le selecteur de periode + lister les options ----
+            lines.append("\n--- POPOVER DATE (selecteur deroule) ---")
+            self._open_period_combobox()
+            time.sleep(0.7)
+            js_options = r"""() => {
+              const W=["Aujourd'hui","Hier","Cette semaine","La semaine dernière",
+                "Ce mois-ci","Le mois dernier","Ce trimestre","Le trimestre dernier",
+                "Cette année","L'année dernière","Plage de dates",
+                "Toute la période","7 derniers jours","30 derniers jours",
+                "Hier et aujourd'hui"];
+              const words=new RegExp('^('+W.join('|')+')$');
+              const out=[], seen=new Set();
+              document.querySelectorAll('*').forEach(e=>{
+                if (e.children.length) return;
+                const t=(e.textContent||'').trim();
+                if(!t||t.length>32) return;
+                const r=e.getBoundingClientRect();
+                if(r.width<=0||r.height<=0) return;
+                const pr=e.parentElement?e.parentElement.getAttribute('role'):'';
+                if (words.test(t) || /option|menuitem/i.test(pr||'') ||
+                    /option|menuitem/i.test(e.getAttribute('role')||'')){
+                  const k=t+'|'+(pr||'');
+                  if(!seen.has(k)){seen.add(k);
+                    out.push({tag:e.tagName.toLowerCase(),
+                      role:e.getAttribute('role')||pr||'',txt:t});}
+                }
+              });
+              return out.slice(0,40);
+            }"""
+            try:
+                opts = self.page.evaluate(js_options)
+                lines.append(f"Options/periodes visibles ({len(opts)}):")
+                for o in opts:
+                    lines.append(f"  [{o['tag']} role={o['role']!r}] {o['txt']!r}")
+            except Exception as e:  # noqa: BLE001
+                lines.append(f"options dump ERREUR: {e}")
+            try:
+                self.page.screenshot(
+                    path=str(Path(CFG.out_dir) / "date_popover_open.png"))
+            except Exception:
+                pass
+
+        out = Path(CFG.out_dir) / "date_dump.txt"
+        try:
+            out.write_text("\n".join(lines), encoding="utf-8")
+            log.info(">>> Diagnostic Date ecrit : %s", out)
+            log.info(">>> Captures : date_popover_closed.png / "
+                     "date_popover_open.png (dossier reports\\)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Ecriture date_dump echouee: %s", e)
+
 
 # ===========================================================================
 #  MAQUETTE EXCEL + EXPORT IMAGE
@@ -2150,6 +2305,8 @@ def main() -> int:
                     help="Fait un seul rapport matinal puis quitte.")
     ap.add_argument("--inspect", action="store_true",
                     help="Mode calibrage : affiche ce qui est detecte.")
+    ap.add_argument("--inspect-date", action="store_true",
+                    help="Diagnostic cible du filtre Date (dump HTML du popover).")
     ap.add_argument("--no-autosend", action="store_true",
                     help="N'envoie pas auto dans Oneteam (copie presse-papier).")
     args = ap.parse_args()
@@ -2157,7 +2314,8 @@ def main() -> int:
     if args.no_autosend:
         CFG.oneteam_autosend = False
 
-    if not (args.run or args.once_hourly or args.once_morning or args.inspect):
+    if not (args.run or args.once_hourly or args.once_morning or args.inspect
+            or args.inspect_date):
         ap.print_help()
         return 0
 
@@ -2171,12 +2329,14 @@ def main() -> int:
     try:
         if args.inspect:
             dash.inspect()
+        if args.inspect_date:
+            dash.inspect_date()
         if args.once_morning:
             run_morning_report(dash)
         if args.once_hourly:
             run_hourly_update(dash)
     finally:
-        if args.inspect:
+        if args.inspect or args.inspect_date:
             input("\n[INSPECTION] Verifiez la fenetre puis Entree pour fermer...")
         dash.stop()
     return 0
