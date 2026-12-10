@@ -603,9 +603,11 @@ class QualtricsDashboard:
     def read_global_nps(self) -> float | None:
         """Lit le nombre central de la jauge 'NPS' (titre 'NPS' exact)."""
         txt = ""
-        # 1) Titre 'NPS' exact -> conteneur widget -> textContent (SVG inclus).
+        # 1) Titre de la jauge : "NPS" seul ou "NPS 192" (badge), mais PAS
+        #    "Score NPS", "Groupes NPS", "NPS - Cette annee", etc.
         try:
-            title = self.page.get_by_text(self.cfg.widget_nps_gauge, exact=True).first
+            title = self.page.get_by_text(
+                re.compile(r"^\s*NPS\s*\d*\s*$"), exact=False).first
             if title.count() > 0:
                 try:
                     title.scroll_into_view_if_needed(timeout=3000)
@@ -755,6 +757,20 @@ class QualtricsDashboard:
                         continue
             except Exception:
                 continue
+        # Recours : clic au coin haut-droit du widget (ou apparait le "...").
+        if container is not None:
+            try:
+                container.hover(timeout=2000)
+                box = container.bounding_box()
+                if box:
+                    self.page.mouse.move(box["x"] + box["width"] - 18,
+                                         box["y"] + 18)
+                    time.sleep(0.2)
+                    self.page.mouse.click(box["x"] + box["width"] - 18,
+                                          box["y"] + 18)
+                    return True
+            except Exception:
+                pass
         # Dernier recours : cliquer un element contenant "..."
         return self._click_text("...", exact=False, timeout=2500)
 
@@ -857,11 +873,85 @@ class QualtricsDashboard:
 
     # --- lecture metier ----------------------------------------------------
     def read_agents(self) -> list[AgentRow]:
-        if not self.open_show_data(self.cfg.widget_agents):
-            log.warning("Lecture agents : widget non ouvert.")
+        # 1) Lecture directe du tableau affiche (avec defilement) -> fiable.
+        agents = self._read_agents_inline()
+        if agents:
+            log.info("Agents lus (tableau inline) : %d", len(agents))
+            return agents
+        # 2) Secours : menu "... -> Afficher les donnees" (modale paginee).
+        log.info("Tableau inline vide -> essai 'Afficher les donnees'.")
+        if self.open_show_data(self.cfg.widget_agents):
+            headers, rows = self.read_modal_table()
+            agents = self._rows_to_agents(headers, rows)
+        if not agents:
+            log.warning("Lecture agents : aucune donnee.")
+        return agents
+
+    def _read_agents_inline(self) -> list[AgentRow]:
+        """Lit le <table> du widget collaborateur en faisant defiler la zone."""
+        container = self._widget_container(self.cfg.widget_agents)
+        if container is None:
             return []
-        headers, rows = self.read_modal_table()
-        return self._rows_to_agents(headers, rows)
+        try:
+            container.scroll_into_view_if_needed(timeout=4000)
+        except Exception:
+            pass
+        table = container.locator("table").first
+        try:
+            if table.count() == 0:
+                return []
+        except Exception:
+            return []
+
+        headers: list[str] = []
+        rows_by_key: dict[str, list[str]] = {}
+        last_count = -1
+        stable = 0
+        for _ in range(80):  # garde-fou
+            h, rows = self._read_one_table(table)
+            if h and not headers:
+                headers = h
+            for r in rows:
+                key = (r[0].strip() if r and r[0] else "")
+                if key:
+                    rows_by_key.setdefault(key, r)
+            # Fin si plus aucune nouvelle ligne depuis 3 defilements.
+            if len(rows_by_key) == last_count:
+                stable += 1
+                if stable >= 3:
+                    break
+            else:
+                stable = 0
+                last_count = len(rows_by_key)
+            scrolled = self._scroll_inside(table)
+            time.sleep(0.35)
+            if not scrolled:
+                break
+        return self._rows_to_agents(headers, list(rows_by_key.values()))
+
+    @staticmethod
+    def _scroll_inside(inner_locator) -> bool:
+        """Defile l'ancetre scrollable le plus proche de `inner_locator`."""
+        try:
+            return bool(inner_locator.evaluate(
+                """node => {
+                    let p = node;
+                    while (p) {
+                        const st = getComputedStyle(p);
+                        const scrollable = (p.scrollHeight > p.clientHeight + 4) &&
+                            /(auto|scroll)/.test(st.overflowY);
+                        if (scrollable && p.scrollTop + p.clientHeight < p.scrollHeight - 2) {
+                            p.scrollTop = Math.min(p.scrollTop + p.clientHeight,
+                                                   p.scrollHeight);
+                            return true;
+                        }
+                        p = p.parentElement;
+                    }
+                    return false;
+                }"""
+            ))
+        except Exception:
+            return False
 
     @staticmethod
     def _rows_to_agents(headers: list[str], rows: list[list[str]]) -> list[AgentRow]:
@@ -925,28 +1015,71 @@ class QualtricsDashboard:
             return []
 
         self._scroll_comments(container)
-        cards = self._comment_cards(container)
         comments: list[CommentRow] = []
-        for i in range(min(len(cards), limit)):
-            try:
-                comments.append(self._parse_comment_card(cards[i]))
-            except Exception as e:  # noqa: BLE001
-                log.debug("parse carte commentaire %d: %s", i, e)
-
-        # Fallback texte si aucune carte detectee.
+        # Primaire : lecture du texte du panneau, decoupe par note (0-10).
+        try:
+            txt = container.inner_text(timeout=5000)
+            comments = self._parse_comments_text(txt)
+        except Exception as e:  # noqa: BLE001
+            log.debug("lecture texte commentaires: %s", e)
+        # Secours : cartes DOM si le parsing texte n'a rien donne.
         if not comments:
-            try:
-                txt = container.inner_text(timeout=4000)
-                for block in self._split_comment_text(txt):
-                    comments.append(block)
-            except Exception:
-                pass
+            cards = self._comment_cards(container)
+            for i in range(min(len(cards), limit)):
+                try:
+                    comments.append(self._parse_comment_card(cards[i]))
+                except Exception:
+                    pass
 
         # Lecture approfondie (registre complet) pour attribuer l'agent.
         if deep and comments:
             self._enrich_comments_with_records(container, comments, deep_limit)
 
         return comments[:limit]
+
+    @staticmethod
+    def _parse_comments_text(txt: str) -> list[CommentRow]:
+        """Decoupe le texte du panneau en commentaires (delimiteur = note 0-10)."""
+        lines = [l.strip() for l in txt.splitlines() if l.strip()]
+
+        def is_note(s: str) -> bool:
+            return bool(re.fullmatch(r"\d{1,2}", s)) and 0 <= int(s) <= 10
+
+        # Se positionner sur la 1re note (saute l'entete / badge).
+        i = 0
+        while i < len(lines) and not is_note(lines[i]):
+            i += 1
+
+        out: list[CommentRow] = []
+        while i < len(lines):
+            note = lines[i]
+            i += 1
+            magasin = region = anciennete = ""
+            # Ligne magasin (ni une note, ni la ligne "region • il y a ...").
+            if (i < len(lines) and not is_note(lines[i])
+                    and "•" not in lines[i] and "·" not in lines[i]):
+                magasin = lines[i]
+                i += 1
+            # Ligne "Region • il y a X".
+            if (i < len(lines) and not is_note(lines[i])
+                    and ("•" in lines[i] or "·" in lines[i])):
+                m = re.search(r"(.*?)\s*[•·]\s*(.*)$", lines[i])
+                if m:
+                    region = m.group(1).strip()
+                    anciennete = m.group(2).strip()
+                else:
+                    region = lines[i]
+                i += 1
+            # Verbatim : lignes jusqu'a la prochaine note.
+            verb: list[str] = []
+            while i < len(lines) and not is_note(lines[i]):
+                low = lines[i].lower()
+                if not low.startswith("retour au haut"):
+                    verb.append(lines[i])
+                i += 1
+            out.append(CommentRow(note=note, magasin=magasin, region=region,
+                                  anciennete=anciennete, texte=" ".join(verb).strip()))
+        return out
 
     # --- helpers commentaires ---------------------------------------------
     def _scroll_comments(self, container) -> None:
