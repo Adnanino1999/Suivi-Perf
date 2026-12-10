@@ -157,6 +157,10 @@ class Config:
     oneteam_channel: str = "NPS Daily"
     # Petite pause avant collage (laisser la fenetre prendre le focus).
     oneteam_focus_pause: float = 1.2
+    # Si False : focalise la fenetre + colle l'image mais N'APPUIE PAS sur
+    # Entree (vous verifiez que l'image est dans le bon canal puis validez
+    # vous-meme). Sert au premier test "a blanc" de l'envoi clavier/souris.
+    oneteam_send_enter: bool = True
 
     def __post_init__(self) -> None:
         Path(self.out_dir).mkdir(parents=True, exist_ok=True)
@@ -2730,8 +2734,15 @@ def send_to_oneteam(images: list[Path], caption: str) -> None:
             pass
         pyautogui.hotkey("ctrl", "v")
         time.sleep(1.4)   # laisser l'upload de l'image se faire
-        pyautogui.press("enter")
-        log.info("Capture envoyee dans Oneteam (%s).", CFG.oneteam_channel)
+        if CFG.oneteam_send_enter:
+            pyautogui.press("enter")
+            log.info("Capture envoyee dans Oneteam (%s).", CFG.oneteam_channel)
+        else:
+            log.info("Image collee dans Oneteam (%s) SANS envoi. Verifiez le "
+                     "canal puis appuyez vous-meme sur Entree.",
+                     CFG.oneteam_channel)
+            _notify("NPS Daily",
+                    "Image collee (test). Verifiez le canal puis Entree.")
     except Exception as e:  # noqa: BLE001
         log.warning("Envoi auto Oneteam echoue (%s) -> collage manuel.", e)
         _notify("NPS Daily",
@@ -2897,10 +2908,16 @@ def main() -> int:
                     help="Diagnostic cible du filtre Date (dump HTML du popover).")
     ap.add_argument("--no-autosend", action="store_true",
                     help="N'envoie pas auto dans Oneteam (copie presse-papier).")
+    ap.add_argument("--autosend-dry", action="store_true",
+                    help="Test envoi clavier/souris : focalise Oneteam et colle "
+                         "l'image mais N'APPUIE PAS sur Entree (vous validez).")
     args = ap.parse_args()
 
     if args.no_autosend:
         CFG.oneteam_autosend = False
+    if args.autosend_dry:
+        CFG.oneteam_autosend = True
+        CFG.oneteam_send_enter = False
 
     if not (args.run or args.once_hourly or args.once_morning or args.inspect
             or args.inspect_date):
