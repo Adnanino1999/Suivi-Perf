@@ -171,7 +171,7 @@ CFG = Config()
 # On privilegie des locateurs par TEXTE (robustes aux changements de classes).
 SELECTORS = {
     # Element present uniquement quand le dashboard est charge (detection login).
-    "ready_marker_text": "Vue detaillee Foundever",
+    "ready_marker_text": "Vue détaillée Foundever",
     # Pilule/bouton du filtre Date (on clique dessus pour ouvrir le menu).
     "date_pill_text": "Date",
     # Dropdown des filtres enregistres (haut gauche).
@@ -182,7 +182,7 @@ SELECTORS = {
     "widget_more_aria": "Options",          # aria-label possible
     "widget_more_text": "...",              # fallback texte
     # Entree du menu contextuel d'un widget.
-    "show_data_text": "Afficher les donnees",
+    "show_data_text": "Afficher les données",
     # Modale "Afficher les donnees".
     "modal_next_text": "",                  # bouton suivant (souvent une fleche)
     "modal_close_aria": "Close",
@@ -192,7 +192,7 @@ SELECTORS = {
     # Titre de la modale "Registre complet".
     "full_record_title": "Registre complet",
     # Bouton de fermeture de "Registre complet".
-    "full_record_close_text": "Cloturer",
+    "full_record_close_text": "Clôturer",
     # Dans "Registre complet" : libelle de la ligne qui contient le LDAP agent.
     "record_agent_label": "Nom AGENT",
     # Libelle du verbatim (reponse ouverte). Adapter apres --inspect si besoin.
@@ -460,7 +460,15 @@ class QualtricsDashboard:
         time.sleep(self.cfg.settle_seconds)
 
     def _leaf(self, text: str):
-        """Element le plus interne contenant `text` (accents/casse ignores)."""
+        """Locateur du texte `text`. Natif (rapide) d'abord, XPath en secours."""
+        # 1) Rapide : get_by_text natif (accents respectes -> libelles config OK).
+        try:
+            loc = self.page.get_by_text(text, exact=False)
+            if loc.count() > 0:
+                return loc
+        except Exception:
+            pass
+        # 2) Secours lent, insensible aux accents (rarement necessaire).
         try:
             loc = self.page.locator(xpath_leaf_contains(text))
             return loc if loc.count() > 0 else None
@@ -468,26 +476,22 @@ class QualtricsDashboard:
             return None
 
     def _text_present(self, text: str) -> bool:
-        # 1) Recherche directe (accents ignores).
-        try:
-            loc = self._leaf(text)
-            if loc is not None and loc.first.is_visible(timeout=1200):
-                return True
-        except Exception:
-            pass
-        # 2) 2e chance apres defilement (widgets charges paresseusement).
-        try:
-            self.reveal_widgets()
-            loc = self._leaf(text)
-            return bool(loc is not None and loc.first.is_visible(timeout=1200))
-        except Exception:
-            return False
+        for attempt in range(2):
+            try:
+                loc = self.page.get_by_text(text, exact=False).first
+                if loc.is_visible(timeout=1200):
+                    return True
+            except Exception:
+                pass
+            if attempt == 0:
+                self.reveal_widgets()
+        return False
 
     def _click_text(self, text: str, exact: bool = False, timeout: int = 8000) -> bool:
-        # On tente le locateur "leaf" (accents ignores), puis get_by_text en secours.
+        # Natif (rapide) d'abord, puis XPath insensible aux accents en secours.
         for getter in (
-            lambda: self.page.locator(xpath_leaf_contains(text)).first,
             lambda: self.page.get_by_text(text, exact=exact).first,
+            lambda: self.page.locator(xpath_leaf_contains(text)).first,
         ):
             try:
                 loc = getter()
@@ -600,7 +604,7 @@ class QualtricsDashboard:
         txt = ""
         # 1) Titre 'NPS' exact -> conteneur widget -> textContent (SVG inclus).
         try:
-            title = self.page.locator(xpath_leaf_equals(self.cfg.widget_nps_gauge)).first
+            title = self.page.get_by_text(self.cfg.widget_nps_gauge, exact=True).first
             if title.count() > 0:
                 try:
                     title.scroll_into_view_if_needed(timeout=3000)
@@ -1169,10 +1173,10 @@ class QualtricsDashboard:
 
         # 2) Dump des libelles candidats (pour recaler la config si besoin).
         dump_lines.append("\n--- Libelles contenant des mots-cles ---")
-        for kw in ["nps", "indicateurs", "collaborateur", "commentaires",
-                   "afficher", "site", "motif"]:
+        for kw in ["NPS", "Indicateurs", "collaborateur", "Commentaires",
+                   "Afficher", "Site", "motif"]:
             try:
-                loc = self.page.locator(xpath_leaf_contains(kw))
+                loc = self.page.get_by_text(kw, exact=False)
                 n = min(loc.count(), 25)
                 found = []
                 for i in range(n):
