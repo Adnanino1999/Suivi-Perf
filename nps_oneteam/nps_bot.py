@@ -602,47 +602,78 @@ class QualtricsDashboard:
     # --- jauge NPS globale -------------------------------------------------
     def read_global_nps(self) -> float | None:
         """Lit le nombre central de la jauge 'NPS' (titre 'NPS' exact)."""
-        txt = ""
-        # 1) Titre de la jauge : "NPS" seul ou "NPS 163" (badge), mais PAS
-        #    "Score NPS", "Groupes NPS", "NPS - Cette annee", etc.
-        #    On remonte les ancetres et on garde le PLUS GRAND bloc ne contenant
-        #    qu'un seul "NPS" (= la carte jauge, sans les widgets voisins).
+        # On localise en JS la "carte jauge" : un bloc qui contient
+        # "par rapport" (ligne de variation) + "NPS", mais PAS "cette annee".
+        # On y lit le plus GRAND nombre affiche (la grande valeur centrale),
+        # et on renvoie aussi le texte du bloc pour analyse de secours.
+        res = None
         try:
-            title = self.page.get_by_text(
-                re.compile(r"^\s*NPS\s*\d*\s*$")).first
-            if title.count() > 0:
-                try:
-                    title.scroll_into_view_if_needed(timeout=3000)
-                except Exception:
-                    pass
-                best = ""
-                for lvl in range(1, 10):
-                    try:
-                        cont = title.locator(f"xpath=ancestor::*[{lvl}]").first
-                        t = cont.evaluate("el => el.textContent || ''")
-                    except Exception:
-                        continue
-                    if not t:
-                        continue
-                    if fold(t).count("nps") == 1:
-                        best = t            # encore limite a la seule jauge
-                    elif best:
-                        break               # l'ancetre englobe d'autres widgets
-                txt = best
+            res = self.page.evaluate(
+                r"""() => {
+                  function bigNumIn(el){
+                    let best=null, bs=-1;
+                    el.querySelectorAll('*').forEach(n => {
+                      if (n.children.length) return;        // feuilles seulement
+                      const t=(n.textContent||'').trim();
+                      if (/^-?\d{1,3}$/.test(t)) {
+                        const v=parseInt(t,10);
+                        if (v>=-100 && v<=100) {
+                          const fs=parseFloat(getComputedStyle(n).fontSize)||0;
+                          if (fs>bs) { bs=fs; best=v; }
+                        }
+                      }
+                    });
+                    return best;
+                  }
+                  let cards=[...document.querySelectorAll('div,section')]
+                    .filter(el => {
+                      const t=el.textContent||'';
+                      return /par rapport/i.test(t) && t.length<400;
+                    })
+                    .sort((a,b)=>a.textContent.length-b.textContent.length);
+                  for (const c of cards) {
+                    const t=c.textContent||'';
+                    if (/cette ann/i.test(t)) continue;      // skip "NPS - Cette annee"
+                    if (!/NPS/.test(t)) continue;
+                    return { text: t, big: bigNumIn(c) };
+                  }
+                  return null;
+                }"""
+            )
         except Exception as e:  # noqa: BLE001
-            log.debug("titre NPS jauge: %s", e)
-        # 2) Secours : conteneur generique.
-        if not txt:
+            log.debug("JS jauge NPS: %s", e)
+
+        if res:
+            big = res.get("big")
+            if isinstance(big, (int, float)) and -100 <= big <= 100:
+                return float(big)
+            # Secours 1 : analyse du texte de la carte.
+            v = self._parse_gauge_value(res.get("text", ""))
+            if v is not None:
+                return v
+            # Secours 2 : calcul via "±delta ... (precedent)".
+            v = self._gauge_from_delta(res.get("text", ""))
+            if v is not None:
+                return v
+
+        log.warning("Jauge NPS : valeur introuvable.")
+        return None
+
+    @staticmethod
+    def _gauge_from_delta(txt: str) -> float | None:
+        """Deduit la valeur : 'precedent (NN)' + 'variation ±N'."""
+        folded = fold(txt)
+        m = re.search(r"([+-]\s*\d+)\s*par\s*rapport.*?\((-?\d+)\)", folded)
+        if m:
             try:
-                widget = self._widget_container(self.cfg.widget_nps_gauge)
-                if widget is not None:
-                    txt = widget.evaluate("el => el.textContent || ''")
-            except Exception as e:  # noqa: BLE001
-                log.warning("Lecture jauge NPS echouee: %s", e)
-        if not txt:
-            log.warning("Widget jauge NPS introuvable / vide.")
-            return None
-        return self._parse_gauge_value(txt)
+                delta = int(m.group(1).replace(" ", ""))
+                prev = int(m.group(2))
+                val = prev + delta
+                if -100 <= val <= 100:
+                    return float(val)
+            except ValueError:
+                pass
+        return None
 
     @staticmethod
     def _parse_gauge_value(txt: str) -> float | None:
