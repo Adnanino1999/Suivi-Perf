@@ -1714,6 +1714,18 @@ class QualtricsDashboard:
         # sinon le tableau collaborateur reste vide (agents=0).
         self.reveal_widgets()
         nps = self.read_global_nps()
+        if nps is None:
+            # La jauge peut ne pas etre encore rendue apres un changement de
+            # periode (MTD / Semaine) : on laisse reposer puis on relit.
+            for _ in range(2):
+                try:
+                    self.page.evaluate("window.scrollTo(0,0)")
+                except Exception:  # noqa: BLE001
+                    pass
+                self.page.wait_for_timeout(1500)
+                nps = self.read_global_nps()
+                if nps is not None:
+                    break
         delta = self.read_nps_delta()
         agents = self.read_agents()
         comments = self.read_comments() if with_comments else []
