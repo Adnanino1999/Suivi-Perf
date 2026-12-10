@@ -1298,16 +1298,22 @@ class QualtricsDashboard:
         time.sleep(0.3)
 
     def _comment_cards(self, container):
-        """Renvoie une liste de locateurs, un par carte de commentaire."""
+        """Renvoie une liste de locateurs, un par carte de REPONSE.
+
+        DOM reel : chaque commentaire est un <div data-testid='response-wrapper'
+        class='styles__response___...' role='listitem'> qui contient le bouton
+        '...' (data-testid='ellipsis-menu-label').
+        """
         for sel in [
-            "[class*='comment']", "[class*='Comment']",
-            "[class*='response']", "[class*='record']",
-            "li", "article",
+            "[data-testid='response-wrapper']",
+            "[class*='styles__response___']",
+            "[role='listitem']",
+            "[class*='response']",
         ]:
             try:
                 loc = container.locator(sel)
                 n = loc.count()
-                if 1 < n < 500:
+                if 0 < n < 500:
                     return [loc.nth(i) for i in range(n)]
             except Exception:
                 continue
@@ -1361,55 +1367,51 @@ class QualtricsDashboard:
         def menu_ok() -> bool:
             try:
                 return self.page.get_by_text(full, exact=False).first.is_visible(
-                    timeout=700)
+                    timeout=900)
             except Exception:
                 return False
 
+        # Bouton '...' reel : aria-label="Menu" data-testid="ellipsis-menu-label"
+        # aria-haspopup="listbox", dans .styles__response-menu-button.
         selectors = [
-            "button[aria-haspopup]", "[aria-haspopup='menu']",
-            "[aria-haspopup='true']",
-            "button[aria-label*='option' i]", "button[aria-label*='menu' i]",
-            "button[aria-label*='action' i]", "button[aria-label*='plus' i]",
-            "button[aria-label*='more' i]", "button[title*='option' i]",
-            "[class*='kebab']", "[class*='ellipsis']", "[class*='overflow']",
-            "[class*='menu-trigger']", "[class*='actions'] button",
-            "[class*='action'] button", "[class*='option'] button",
-            "button[class*='menu']", "button[class*='more']",
-            "button[class*='option']", "button[class*='icon']",
-            "button", "[role='button']", "a[role='button']",
+            "[data-testid='ellipsis-menu-label']",
+            "button[aria-label='Menu']",
+            "button[aria-haspopup='listbox']",
+            "[class*='response-menu-button'] button",
+            "button[aria-haspopup='menu']",
+            "button[aria-label*='Menu' i]",
         ]
-        # 1) survol pour reveler les actions, puis essais dans la carte.
-        for scope_getter in (lambda: card,
-                             lambda: card.locator("xpath=..")):
+        try:
+            card.scroll_into_view_if_needed(timeout=2000)
+            card.hover(timeout=1200)
+        except Exception:
+            pass
+        time.sleep(0.2)
+        for sel in selectors:
             try:
-                scope = scope_getter()
+                loc = card.locator(sel)
+                cnt = loc.count()
             except Exception:
                 continue
-            try:
-                card.scroll_into_view_if_needed(timeout=2000)
-                card.hover(timeout=1500)
-            except Exception:
-                pass
-            time.sleep(0.2)
-            for sel in selectors:
-                try:
-                    loc = scope.locator(sel)
-                    cnt = loc.count()
-                except Exception:
-                    continue
-                for j in range(min(cnt, 5)):
-                    el = loc.nth(j)
+            for j in range(min(cnt, 3)):
+                el = loc.nth(j)
+                clicked = False
+                for kw in ({"timeout": 1200}, {"timeout": 900, "force": True}):
                     try:
                         el.scroll_into_view_if_needed(timeout=700)
-                        el.click(timeout=1000)
+                        el.click(**kw)
+                        clicked = True
+                        break
                     except Exception:
                         continue
-                    if menu_ok():
-                        return True
-                    try:
-                        self.page.keyboard.press("Escape")
-                    except Exception:
-                        pass
+                if not clicked:
+                    continue
+                if menu_ok():
+                    return True
+                try:
+                    self.page.keyboard.press("Escape")
+                except Exception:
+                    pass
         return False
 
     def _dump_comment_card(self, card) -> None:
