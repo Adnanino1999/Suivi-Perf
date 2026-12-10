@@ -606,61 +606,66 @@ class QualtricsDashboard:
         return False
 
     def _select_period(self, label: str) -> bool:
-        """Dans le popover Date : ouvre le selecteur de periode et choisit `label`."""
-        if self._click_period_option(label):
-            return True
-        self._open_period_combobox()
-        time.sleep(0.4)
+        """Dans le popover Date : ouvre le menu de periode et choisit `label`."""
+        if not self._open_period_combobox():
+            return False
+        time.sleep(0.6)
         return self._click_period_option(label)
 
-    def _open_period_combobox(self) -> None:
-        for getter in (
-            lambda: self.page.get_by_role("combobox").first,
-            lambda: self.page.locator("[role='combobox']").first,
-            lambda: self.page.locator("select").first,
-        ):
+    def _open_period_combobox(self) -> bool:
+        """Clique le bouton selecteur de periode DU popover Date.
+
+        DOM reel : <button aria-label="Selection de Date <valeur>"
+        class="btn btn-select" qstrap.select-menu items="getDateRangeMenu()">.
+        """
+        getters = (
+            lambda: self.page.locator('button[aria-label^="Sélection de Date"]'),
+            lambda: self.page.locator('button[aria-label^="Selection de Date"]'),
+            lambda: self.page.locator(".date-filter button.btn-select"),
+            lambda: self.page.locator(".date-filter button"),
+        )
+        for getter in getters:
             try:
                 loc = getter()
                 if loc.count() > 0:
-                    loc.click(timeout=1800)
-                    return
+                    loc.first.scroll_into_view_if_needed(timeout=1500)
+                    loc.first.click(timeout=2000)
+                    return True
             except Exception:
                 continue
-        for cur in ["Ce mois-ci", "Aujourd'hui", "Hier", "Cette semaine",
-                    "Ce trimestre", "Cette année", "Plage de dates",
-                    "Toute la période"]:
-            if self._click_text(cur):
-                return
+        return False
 
     def _click_period_option(self, label: str) -> bool:
-        # <select> natif ?
-        try:
-            sel = self.page.locator("select").first
-            if sel.count() > 0:
-                try:
-                    sel.select_option(label=label, timeout=1500)
-                    return True
-                except Exception:
-                    pass
-        except Exception:
-            pass
-        # role=option
-        try:
-            opt = self.page.get_by_role("option", name=label, exact=True).first
-            if opt.count() > 0 and opt.is_visible(timeout=800):
-                opt.click(timeout=1800)
-                return True
-        except Exception:
-            pass
-        # texte exact visible dans le menu ouvert
+        """Clique l'option de periode `label` dans le menu qstrap ouvert."""
+        # 1) role=menuitem / option (menu ARIA)
+        for role in ("menuitem", "option"):
+            try:
+                opt = self.page.get_by_role(role, name=label, exact=True)
+                for i in range(min(opt.count(), 8)):
+                    el = opt.nth(i)
+                    try:
+                        if el.is_visible(timeout=500):
+                            el.click(timeout=1500)
+                            return True
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+        # 2) texte exact visible, hors bouton declencheur (.date-filter).
+        #    On parcourt du DERNIER au premier (l'item de menu est rendu
+        #    apres le span du bouton) et on saute le declencheur.
         try:
             loc = self.page.get_by_text(label, exact=True)
-            for i in range(min(loc.count(), 6)):
+            n = loc.count()
+            for i in range(n - 1, -1, -1):
+                el = loc.nth(i)
                 try:
-                    el = loc.nth(i)
-                    if el.is_visible(timeout=600):
-                        el.click(timeout=1500)
-                        return True
+                    if not el.is_visible(timeout=400):
+                        continue
+                    if el.evaluate("e => !!e.closest('.date-filter')"):
+                        continue
+                    el.click(timeout=1200)
+                    return True
                 except Exception:
                     continue
         except Exception:
@@ -669,77 +674,76 @@ class QualtricsDashboard:
 
     # --- jauge NPS globale -------------------------------------------------
     def read_global_nps(self) -> float | None:
-        """Lit le nombre central de la jauge 'NPS' (titre 'NPS' exact)."""
-        # On localise en JS la "carte jauge" : un bloc qui contient
-        # "par rapport" (ligne de variation) + "NPS", mais PAS "cette annee".
-        # On y lit le plus GRAND nombre affiche (la grande valeur centrale),
-        # et on renvoie aussi le texte du bloc pour analyse de secours.
+        """Lit la grande valeur de la jauge 'NPS' principale de l'en-tete.
+
+        Deux jauges partagent la meme police geante (~72px) : 'NPS' (ex. 36)
+        et 'NPS - Cette annee' (ex. 32). On repere la carte 'Cette annee'
+        pour l'exclure, puis on prend la premiere grande valeur restante
+        (en ordre DOM, la jauge 'NPS' principale arrive en premier).
+        """
         res = None
         try:
             res = self.page.evaluate(
                 r"""() => {
-                  function bigNumIn(el){
-                    let best=null, bs=-1;
-                    el.querySelectorAll('*').forEach(n => {
-                      if (n.children.length) return;        // feuilles seulement
-                      const t=(n.textContent||'').trim();
-                      if (/^-?\d{1,3}$/.test(t)) {
-                        const v=parseInt(t,10);
-                        if (v>=-100 && v<=100) {
-                          const fs=parseFloat(getComputedStyle(n).fontSize)||0;
-                          if (fs>bs) { bs=fs; best=v; }
-                        }
+                  const leaves=[...document.querySelectorAll('*')]
+                     .filter(n=>!n.children.length);
+                  const nums=[];
+                  for (const n of leaves){
+                    const t=(n.textContent||'').trim();
+                    if (/^-?\d{1,3}$/.test(t)){
+                      const v=parseInt(t,10);
+                      if (v>=-100 && v<=100){
+                        const fs=parseFloat(getComputedStyle(n).fontSize)||0;
+                        nums.push({el:n, v, fs});
                       }
-                    });
-                    return best;
-                  }
-                  // 1) PRIORITE : ancrer sur le titre EXACTEMENT "NPS"
-                  //    (jamais "NPS - Cette annee", "Score NPS", "Groupes NPS").
-                  const titres=[...document.querySelectorAll('*')].filter(n =>
-                     !n.children.length && (n.textContent||'').trim()==='NPS');
-                  for (const tt of titres) {
-                    let c=tt;
-                    for (let i=0; i<8 && c; i++) {
-                      const t=c.textContent||'';
-                      if (/par rapport/i.test(t) && !/cette ann/i.test(t)) {
-                        const v=bigNumIn(c);
-                        if (v!==null) return { text:t, big:v };
-                      }
-                      c=c.parentElement;
                     }
                   }
-                  // 2) SECOURS : plus petite carte avec "par rapport" + "NPS"
-                  //    (hors "Cette annee").
-                  let cards=[...document.querySelectorAll('div,section')]
-                    .filter(el => {
-                      const t=el.textContent||'';
-                      return /par rapport/i.test(t) && t.length<400;
-                    })
-                    .sort((a,b)=>a.textContent.length-b.textContent.length);
-                  for (const c of cards) {
-                    const t=c.textContent||'';
-                    if (/cette ann/i.test(t)) continue;
-                    if (!/NPS/.test(t)) continue;
-                    return { text: t, big: bigNumIn(c) };
+                  if (!nums.length) return null;
+                  const maxfs=Math.max(...nums.map(x=>x.fs));
+                  // la police geante des jauges doit vraiment ressortir
+                  if (maxfs < 32) return null;
+                  const bigs=nums.filter(x=>x.fs>=maxfs-2);
+                  function hasBig(c){
+                    for (const e of c.querySelectorAll('*')){
+                      if (e.children.length) continue;
+                      const s=(e.textContent||'').trim();
+                      if(!/^-?\d{1,3}$/.test(s)) continue;
+                      const f=parseFloat(getComputedStyle(e).fontSize)||0;
+                      if (f>=maxfs-2) return true;
+                    }
+                    return false;
                   }
-                  return null;
+                  // Carte "Cette annee" : plus petit ancetre du libelle qui
+                  // contient aussi une grande valeur (= sa propre jauge).
+                  let yearly=null;
+                  for (const n of leaves){
+                    if (/cette ann/i.test(n.textContent||'')){
+                      let c=n;
+                      for (let i=0;i<10 && c;i++){
+                        if (hasBig(c)){ yearly=c; break; }
+                        c=c.parentElement;
+                      }
+                      if (yearly) break;
+                    }
+                  }
+                  for (const b of bigs){
+                    if (yearly && yearly.contains(b.el)) continue;
+                    return {big:b.v, fs:b.fs, n:bigs.length,
+                            excluded:(yearly!=null)};
+                  }
+                  return {big:bigs[0].v, fs:bigs[0].fs, n:bigs.length,
+                          excluded:(yearly!=null)};
                 }"""
             )
         except Exception as e:  # noqa: BLE001
             log.debug("JS jauge NPS: %s", e)
 
-        if res:
-            big = res.get("big")
-            if isinstance(big, (int, float)) and -100 <= big <= 100:
+        if res and isinstance(res.get("big"), (int, float)):
+            big = res["big"]
+            if -100 <= big <= 100:
+                log.debug("Jauge NPS: big=%s fs=%s n=%s excl=%s",
+                          big, res.get("fs"), res.get("n"), res.get("excluded"))
                 return float(big)
-            # Secours 1 : analyse du texte de la carte.
-            v = self._parse_gauge_value(res.get("text", ""))
-            if v is not None:
-                return v
-            # Secours 2 : calcul via "±delta ... (precedent)".
-            v = self._gauge_from_delta(res.get("text", ""))
-            if v is not None:
-                return v
 
         log.warning("Jauge NPS : valeur introuvable.")
         return None
