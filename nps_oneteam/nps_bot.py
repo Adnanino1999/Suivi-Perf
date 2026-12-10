@@ -1601,19 +1601,22 @@ class QualtricsDashboard:
                         return vv
             return ""
 
-        # --- Agent (LDAP) : libelle contenant "agent" dont la valeur est un ---
-        # --- identifiant numerique. Ex : "Prenom NOM ldap AGENT" = 10229039. --
+        # --- Agent (LDAP) : libelle contenant "agent" OU "ldap" dont la valeur
+        # --- est un identifiant numerique. Ex : "Prenom NOM ldap AGENT" ou
+        # --- "Embedded Data - ldap" = 10229039. On privilegie un LDAP connu
+        # --- de l'annuaire.
         ldap = ""
         best_rank = -1
         for kk, vv in norm.items():
-            if "agent" not in kk:
+            if "agent" not in kk and "ldap" not in kk:
                 continue
-            digits = re.fullmatch(r"\d{5,}", (vv or "").strip())
-            if not digits:
+            val = (vv or "").strip()
+            if not re.fullmatch(r"\d{5,}", val):
                 continue
-            rank = (2 if "ldap" in kk else 0) + (1 if "nom" in kk else 0)
+            rank = ((2 if "ldap" in kk else 0) + (1 if "nom" in kk else 0)
+                    + (3 if DIRECTORY.get(val) is not None else 0))
             if rank > best_rank:
-                best_rank, ldap = rank, vv.strip()
+                best_rank, ldap = rank, val
         if ldap:
             comment.agent_ldap = ldap
             comment.agent_nom = DIRECTORY.name(ldap)
