@@ -526,24 +526,107 @@ class QualtricsDashboard:
 
     # --- filtres -----------------------------------------------------------
     def select_saved_filter(self, name: str) -> None:
-        """Ouvre le dropdown des filtres enregistres et choisit `name`."""
+        """Applique un filtre enregistre via le bouton 'Filtres' (haut gauche).
+
+        Le menu deroulant du bouton 'Filtres' liste : Enregistrer sous... /
+        Enregistrer / Wave 1 / Wave 2 / Wave 3 / NPS - Rabat / Gerer les
+        filtres enregistres. On ouvre ce menu puis on clique l'entree `name`.
+        """
         log.info("Filtre enregistre -> %s", name)
-        ok = self._click_text(SELECTORS["saved_filter_button_text"])
-        if not ok:
-            # Le bouton affiche peut-etre deja le nom d'une wave : on cherche
-            # un bouton de filtre generique en haut de page.
-            self._click_any_filter_button()
-        time.sleep(0.6)
-        # Choix de l'entree dans le menu deroulant.
-        chosen = self._click_text(name, exact=True)
-        if not chosen:
-            self._click_text(name, exact=False)
+        self._ensure_filters_visible()
+        for attempt in range(3):
+            if not self._open_filters_menu():
+                log.debug("Menu 'Filtres' non ouvert (essai %d).", attempt + 1)
+                time.sleep(0.8)
+                continue
+            if self._click_saved_filter_entry(name):
+                self._wait_settle()
+                return
+            # Entree non cliquee : on referme et on reessaie.
+            try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            time.sleep(0.6)
+        log.warning("Filtre enregistre '%s' : application incertaine.", name)
         self._wait_settle()
 
-    def _click_any_filter_button(self) -> None:
-        for lbl in [self.cfg.saved_filter_global, "Wave 1", "Wave 2", "Wave 3"]:
-            if self._click_text(lbl):
-                return
+    def _open_filters_menu(self) -> bool:
+        """Clique le bouton 'Filtres' et attend l'apparition du menu deroulant
+        (reconnaissable a ses entrees 'Enregistrer sous...' / 'Gerer les
+        filtres enregistres')."""
+        cands = []
+        try:
+            cands.append(self.page.get_by_role(
+                "button", name=re.compile(r"^\s*Filtres", re.I)))
+        except Exception:
+            pass
+        try:
+            cands.append(self.page.locator("button, [role='button']")
+                         .filter(has_text=re.compile(r"^\s*Filtres\s*$", re.I)))
+        except Exception:
+            pass
+        try:
+            cands.append(self.page.get_by_text("Filtres", exact=True))
+        except Exception:
+            pass
+        for loc in cands:
+            try:
+                n = loc.count()
+            except Exception:
+                continue
+            for i in range(min(n, 5)):
+                try:
+                    el = loc.nth(i)
+                    el.scroll_into_view_if_needed(timeout=2000)
+                    el.click(timeout=2500)
+                    if self._filters_menu_open(timeout_ms=2500):
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _filters_menu_open(self, timeout_ms: int = 1500) -> bool:
+        markers = ["Enregistrer sous", "Gérer les filtres", "Gerer les filtres"]
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            for lbl in markers:
+                try:
+                    loc = self.page.get_by_text(lbl, exact=False).first
+                    if loc.is_visible(timeout=250):
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _click_saved_filter_entry(self, name: str) -> bool:
+        """Clique l'entree `name` DANS le menu deroulant deja ouvert.
+
+        On evite de confondre avec une pilule de filtre du bandeau en se
+        limitant aux elements cliquables du menu (role=menuitem / option /
+        entree de liste), puis en repli sur un clic texte exact.
+        """
+        scoped = [
+            lambda: self.page.get_by_role("menuitem",
+                                          name=re.compile(rf"^\s*{re.escape(name)}\s*$", re.I)),
+            lambda: self.page.get_by_role("option",
+                                          name=re.compile(rf"^\s*{re.escape(name)}\s*$", re.I)),
+            lambda: self.page.locator("[role='menu'] li, .dropdown-menu li, "
+                                      "ul[role='listbox'] li")
+                        .filter(has_text=re.compile(rf"^\s*{re.escape(name)}\s*$")),
+        ]
+        for getter in scoped:
+            try:
+                loc = getter().first
+                if loc.is_visible(timeout=800):
+                    loc.click(timeout=2500)
+                    return True
+            except Exception:
+                continue
+        # Repli : clic texte exact (le menu etant ouvert, l'entree est en avant-plan).
+        if self._click_text(name, exact=True):
+            return True
+        return self._click_text(name, exact=False)
 
     def set_date_period(self, label: str) -> None:
         """Ouvre la pilule Date et selectionne une periode (Hier, Ce mois-ci...)."""
