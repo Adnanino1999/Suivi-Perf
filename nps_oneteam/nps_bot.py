@@ -1375,7 +1375,11 @@ class QualtricsDashboard:
         agents: list[AgentRow] = []
         for row in rows:
             ldap = (get(row, i_ldap) or (row[0] if row else "")).strip()
-            if not ldap:
+            # Ne garder que les vraies lignes agent : l'identifiant doit etre un
+            # LDAP numerique. Cela exclut les lignes de moyennes par question
+            # (ex. "Satisfaction globale", "Du temps d'attente", "Agent") qui
+            # peuvent apparaitre dans le meme tableau.
+            if not re.fullmatch(r"\d{4,}", ldap):
                 continue
             agents.append(AgentRow(
                 ldap=ldap,
@@ -1741,6 +1745,10 @@ class QualtricsDashboard:
                     continue
                 time.sleep(0.6)
                 record = self._read_registre_complet()
+                # La modale peut charger lentement : si vide, on relit.
+                if not record:
+                    time.sleep(0.9)
+                    record = self._read_registre_complet()
                 if record:
                     ok_record += 1
                 if i == 0 and record:
@@ -1751,10 +1759,21 @@ class QualtricsDashboard:
                 before = getattr(comments[i], "agent_nom", "") or ""
                 self._apply_record(comments[i], record)
                 after = getattr(comments[i], "agent_nom", "") or ""
+                # Agent toujours vide ? On relit le registre une fois (modale
+                # parfois partielle) avant d'abandonner.
+                if not after:
+                    time.sleep(0.6)
+                    record2 = self._read_registre_complet()
+                    if record2:
+                        self._apply_record(comments[i], record2)
+                        after = getattr(comments[i], "agent_nom", "") or ""
                 if after and after != before:
                     ok_agent += 1
                 elif not after:
-                    log.info("  [%d] agent non identifie dans le registre.", i)
+                    log.info("  [%d] agent non identifie dans le registre "
+                             "(note=%s magasin=%s).", i,
+                             comments[i].note, comments[i].magasin)
+                    self._dump_record_debug(i, record)
                 self._close_full_record()
             except Exception as e:  # noqa: BLE001
                 log.info("  [%d] erreur enrichissement: %s", i, e)
@@ -1764,6 +1783,17 @@ class QualtricsDashboard:
                     pass
         log.info("Enrichissement termine : menu ouvert=%d, registre lu=%d, "
                  "agent identifie=%d.", ok_open, ok_record, ok_agent)
+
+    def _dump_record_debug(self, idx: int, record: dict[str, str]) -> None:
+        """Ecrit le registre d'un commentaire non identifie (diagnostic)."""
+        try:
+            out = Path(CFG.out_dir) / f"record_noagent_{idx}.txt"
+            lines = [f"{k}\t{v}" for k, v in (record or {}).items()]
+            out.write_text("\n".join(lines) or "(registre vide)",
+                           encoding="utf-8")
+            log.info("  [%d] registre non identifie dumpe : %s", idx, out)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _read_registre_complet(self) -> dict[str, str]:
         """Lit la modale 'Registre complet' en dict {label: valeur}."""
@@ -2964,28 +2994,25 @@ def copy_image_to_clipboard(png_path: Path) -> bool:
 
 def send_to_oneteam(images: list[Path], caption: str) -> None:
     """
-    Poste la/les capture(s) dans Oneteam.
-      - autosend=True : focalise la fenetre Oneteam, colle l'image (Ctrl+V),
-        Entree. (Gardez le canal 'NPS Daily' ouvert.)
-      - sinon : copie l'image au presse-papier + notification, collage manuel.
+    Poste la/les capture(s) dans Oneteam (une par une).
+      - autosend=True : focalise la fenetre Oneteam, colle chaque image
+        (Ctrl+V) et valide. (Gardez le canal 'NPS Daily' ouvert.)
+      - sinon : copie la 1re image au presse-papier + notification (manuel).
     """
+    images = [p for p in (images or []) if p]
     if not images:
         log.warning("Aucune image a envoyer a Oneteam.")
         return
-    main_img = images[0]
 
-    copied = copy_image_to_clipboard(main_img)
-    log.info("Capture prete : %s  (canal cible: %s)",
-             main_img, CFG.oneteam_channel)
+    log.info("Captures pretes : %d image(s) (canal cible: %s)",
+             len(images), CFG.oneteam_channel)
 
     if not CFG.oneteam_autosend:
+        copy_image_to_clipboard(images[0])
         _notify("NPS Daily pret",
-                f"Collez (Ctrl+V) dans Oneteam / {CFG.oneteam_channel}.")
+                f"Collez (Ctrl+V) dans Oneteam / {CFG.oneteam_channel} "
+                f"({len(images)} image(s)).")
         log.info("AUTOSEND desactive -> collez manuellement (Ctrl+V).")
-        return
-
-    if not copied:
-        log.warning("Image non copiee -> envoi auto annule.")
         return
 
     try:
@@ -2999,39 +3026,56 @@ def send_to_oneteam(images: list[Path], caption: str) -> None:
             return
         _activate_window(w)
         time.sleep(CFG.oneteam_focus_pause)
-
-        # Re-lire la geometrie apres activation (la fenetre a pu bouger).
         w = _oneteam_window() or w
-        ix = w.left + int(w.width * CFG.oneteam_input_rel_x)
-        iy = w.top + int(w.height * CFG.oneteam_input_rel_y)
-        log.info("Oneteam fenetre '%s' @ (%d,%d) %dx%d -> clic saisie (%d,%d)",
-                 (w.title or "")[:40], w.left, w.top, w.width, w.height, ix, iy)
-        pyautogui.click(ix, iy)
-        time.sleep(0.6)
-        # Coller l'image, puis laisser Citrix l'uploader (lent).
-        pyautogui.hotkey("ctrl", "v")
-        time.sleep(CFG.oneteam_paste_wait)
 
-        if not CFG.oneteam_send_enter and not CFG.oneteam_click_send_button:
-            log.info("Image collee dans Oneteam (%s) SANS envoi (mode test). "
-                     "Verifiez le canal puis validez vous-meme.",
-                     CFG.oneteam_channel)
-            _notify("NPS Daily",
-                    "Image collee (test). Verifiez le canal puis envoyez.")
-            return
-
-        if CFG.oneteam_click_send_button:
-            sx = w.left + int(w.width * CFG.oneteam_send_rel_x)
-            sy = w.top + int(w.height * CFG.oneteam_send_rel_y)
-            log.info("Clic bouton d'envoi Oneteam (%d,%d).", sx, sy)
-            pyautogui.click(sx, sy)
-        else:
-            pyautogui.press("enter")
-        log.info("Capture envoyee dans Oneteam (%s).", CFG.oneteam_channel)
+        sent = 0
+        for idx, img in enumerate(images):
+            if not copy_image_to_clipboard(img):
+                log.warning("Image %s non copiee -> ignoree.", img)
+                continue
+            if not _paste_one_image(pyautogui, w):
+                # mode test (pas de validation) : on s'arrete apres le collage.
+                return
+            sent += 1
+            if idx < len(images) - 1:
+                time.sleep(1.2)   # laisser le message precedent partir
+        log.info("%d capture(s) envoyee(s) dans Oneteam (%s).",
+                 sent, CFG.oneteam_channel)
     except Exception as e:  # noqa: BLE001
         log.warning("Envoi auto Oneteam echoue (%s) -> collage manuel.", e)
         _notify("NPS Daily",
                 "Envoi auto KO. Collez manuellement (Ctrl+V) dans Oneteam.")
+
+
+def _paste_one_image(pyautogui, w) -> bool:
+    """Colle l'image du presse-papier dans Oneteam et valide.
+
+    Renvoie True si l'image a ete envoyee ; False en mode test (collage sans
+    validation) pour signaler qu'il faut s'arreter la.
+    """
+    ix = w.left + int(w.width * CFG.oneteam_input_rel_x)
+    iy = w.top + int(w.height * CFG.oneteam_input_rel_y)
+    pyautogui.click(ix, iy)
+    time.sleep(0.6)
+    pyautogui.hotkey("ctrl", "v")
+    time.sleep(CFG.oneteam_paste_wait)   # Citrix : laisser l'upload se faire
+
+    if not CFG.oneteam_send_enter and not CFG.oneteam_click_send_button:
+        log.info("Image collee dans Oneteam (%s) SANS envoi (mode test). "
+                 "Verifiez le canal puis validez vous-meme.",
+                 CFG.oneteam_channel)
+        _notify("NPS Daily",
+                "Image collee (test). Verifiez le canal puis envoyez.")
+        return False
+
+    if CFG.oneteam_click_send_button:
+        sx = w.left + int(w.width * CFG.oneteam_send_rel_x)
+        sy = w.top + int(w.height * CFG.oneteam_send_rel_y)
+        pyautogui.click(sx, sy)
+    else:
+        pyautogui.press("enter")
+    time.sleep(0.6)
+    return True
 
 
 def _oneteam_window():
