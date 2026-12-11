@@ -2052,6 +2052,127 @@ class QualtricsDashboard:
         except Exception as e:  # noqa: BLE001
             log.warning("Ecriture date_dump echouee: %s", e)
 
+    def inspect_filters(self) -> None:
+        """Diagnostic cible : bouton 'Filtres' + menu des filtres enregistres.
+
+        Produit reports/filters_dump.txt (+ captures) : liste des boutons
+        'Filtres' candidats, puis apres ouverture, les entrees du menu (Wave 1
+        / Wave 2 / Wave 3 / NPS - Rabat ...) avec tag/role/classe pour fiabiliser
+        le clic.
+        """
+        log.info("=== INSPECTION MENU FILTRES ===")
+        self.reveal_widgets()
+        lines: list[str] = [f"URL: {self.page.url}", ""]
+
+        # --- 1) Candidats pour le bouton qui ouvre le menu des filtres -------
+        lines.append("--- BOUTONS 'Filtres' CANDIDATS ---")
+        js_btns = r"""() => {
+          const out=[];
+          document.querySelectorAll('button,[role=button],a,div,span').forEach(e=>{
+            const t=(e.textContent||'').replace(/\s+/g,' ').trim();
+            if(!t || t.length>40) return;
+            if(!/filtre/i.test(t)) return;
+            const r=e.getBoundingClientRect();
+            if(r.width<=0||r.height<=0) return;
+            out.push({tag:e.tagName.toLowerCase(),
+              role:e.getAttribute('role')||'',
+              txt:t.slice(0,40),
+              cls:(e.getAttribute('class')||'').slice(0,80),
+              aria:e.getAttribute('aria-label')||''});
+          });
+          return out.slice(0,25);
+        }"""
+        try:
+            for b in self.page.evaluate(js_btns):
+                lines.append(f"  <{b['tag']}> role={b['role']!r} "
+                             f"txt={b['txt']!r} aria={b['aria']!r} cls={b['cls']!r}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"btns dump ERREUR: {e}")
+
+        # --- 2) Ouverture du menu via _open_filters_menu ---------------------
+        try:
+            self.page.screenshot(
+                path=str(Path(CFG.out_dir) / "filtres_menu_closed.png"))
+        except Exception:
+            pass
+        opened = self._open_filters_menu()
+        lines.append(f"\n_open_filters_menu() = {opened}")
+
+        # --- 3) Entrees visibles contenant un nom de filtre connu ------------
+        lines.append("\n--- ENTREES DU MENU (apres ouverture) ---")
+        js_entries = r"""() => {
+          const NAMES=["Wave 1","Wave 2","Wave 3","NPS - Rabat",
+            "Enregistrer sous","Enregistrer","Gérer les filtres",
+            "Gerer les filtres"];
+          const out=[];
+          document.querySelectorAll('*').forEach(e=>{
+            const t=(e.textContent||'').replace(/\s+/g,' ').trim();
+            if(!t||t.length>40) return;
+            const hit=NAMES.some(n=>t===n);
+            if(!hit) return;
+            const r=e.getBoundingClientRect();
+            const vis=(r.width>0&&r.height>0);
+            out.push({tag:e.tagName.toLowerCase(),
+              role:e.getAttribute('role')||'',
+              par:e.parentElement?(e.parentElement.getAttribute('role')||
+                 e.parentElement.tagName.toLowerCase()):'',
+              txt:t, vis,
+              cls:(e.getAttribute('class')||'').slice(0,80)});
+          });
+          // dedoublonne tag+txt
+          const seen=new Set(), res=[];
+          for(const o of out){const k=o.tag+'|'+o.txt+'|'+o.cls;
+            if(!seen.has(k)){seen.add(k);res.push(o);}}
+          return res.slice(0,40);
+        }"""
+        try:
+            entries = self.page.evaluate(js_entries)
+            lines.append(f"Entrees detectees ({len(entries)}):")
+            for o in entries:
+                lines.append(
+                    f"  <{o['tag']}> role={o['role']!r} par={o['par']!r} "
+                    f"vis={o['vis']} txt={o['txt']!r} cls={o['cls']!r}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"entries dump ERREUR: {e}")
+
+        # --- 4) HTML du conteneur du menu (ancre sur 'Gerer les filtres') ----
+        js_html = r"""() => {
+          function up(el,k){let c=el;for(let i=0;i<k&&c;i++)c=c.parentElement;return c;}
+          let anchor=null;
+          for(const n of document.querySelectorAll('*')){
+            if(n.children.length) continue;
+            if(/G[ée]rer les filtres|Enregistrer sous/i.test(n.textContent||'')){
+              anchor=n;break;}
+          }
+          if(!anchor) return {err:'ancre menu introuvable (menu ferme ?)'};
+          const menu=up(anchor,6);
+          let html=menu.outerHTML||'';
+          if(html.length>14000) html=html.slice(0,14000)+'\n...[TRONQUE]';
+          return {html};
+        }"""
+        try:
+            d = self.page.evaluate(js_html)
+            if d.get("err"):
+                lines.append("\nHTML MENU: " + d["err"])
+            else:
+                lines.append("\n>>> HTML MENU FILTRES :\n" + d["html"])
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"html menu dump ERREUR: {e}")
+        try:
+            self.page.screenshot(
+                path=str(Path(CFG.out_dir) / "filtres_menu_open.png"))
+        except Exception:
+            pass
+
+        out = Path(CFG.out_dir) / "filters_dump.txt"
+        try:
+            out.write_text("\n".join(lines), encoding="utf-8")
+            log.info(">>> Diagnostic Filtres ecrit : %s", out)
+            log.info(">>> Captures : filtres_menu_closed.png / "
+                     "filtres_menu_open.png (dossier reports\\)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Ecriture filters_dump echouee: %s", e)
+
 
 # ===========================================================================
 #  MAQUETTE EXCEL + EXPORT IMAGE
@@ -3001,6 +3122,9 @@ def main() -> int:
                     help="Mode calibrage : affiche ce qui est detecte.")
     ap.add_argument("--inspect-date", action="store_true",
                     help="Diagnostic cible du filtre Date (dump HTML du popover).")
+    ap.add_argument("--inspect-filters", action="store_true",
+                    help="Diagnostic cible du menu 'Filtres' (dump des entrees "
+                         "Wave 1/2/3 / NPS - Rabat).")
     ap.add_argument("--no-autosend", action="store_true",
                     help="N'envoie pas auto dans Oneteam (copie presse-papier).")
     ap.add_argument("--autosend-dry", action="store_true",
@@ -3015,7 +3139,7 @@ def main() -> int:
         CFG.oneteam_send_enter = False
 
     if not (args.run or args.once_hourly or args.once_morning or args.inspect
-            or args.inspect_date):
+            or args.inspect_date or args.inspect_filters):
         ap.print_help()
         return 0
 
@@ -3031,12 +3155,14 @@ def main() -> int:
             dash.inspect()
         if args.inspect_date:
             dash.inspect_date()
+        if args.inspect_filters:
+            dash.inspect_filters()
         if args.once_morning:
             run_morning_report(dash)
         if args.once_hourly:
             run_hourly_update(dash)
     finally:
-        if args.inspect or args.inspect_date:
+        if args.inspect or args.inspect_date or args.inspect_filters:
             input("\n[INSPECTION] Verifiez la fenetre puis Entree pour fermer...")
         dash.stop()
     return 0
