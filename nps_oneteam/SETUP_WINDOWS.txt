@@ -1,0 +1,70 @@
+PROGRAMMER L'ENVOI AUTOMATIQUE (Windows)
+=========================================
+
+Le robot (py nps_bot.py --run) s'occupe tout seul, dans la journee, de :
+  - envoyer le RAPPORT MATINAL une fois a 08:00,
+  - envoyer une MISE A JOUR a chaque heure pleine de 08:00 a 19:00,
+dans le canal Oneteam "NPS Daily".
+
+Il faut juste qu'il soit LANCE chaque matin. Deux options.
+
+------------------------------------------------------------------
+CONDITIONS INDISPENSABLES (sinon l'envoi auto echoue)
+------------------------------------------------------------------
+  1. PC allume, session Windows OUVERTE et NON VERROUILLEE
+     (le collage pilote la souris/clavier : ecran verrouille = KO).
+  2. EverTeam (Oneteam) ouvert, sur le canal "NPS Daily".
+  3. Pas de veille automatique pendant la plage 08:00-19:00.
+  4. La 1re fois de la journee, laissez le temps a la connexion SSO
+     Qualtrics de s'etablir (une fenetre peut s'ouvrir).
+
+------------------------------------------------------------------
+OPTION A (la plus simple) : lancement au demarrage de Windows
+------------------------------------------------------------------
+  1. Faites un clic droit sur "lancer_nps.bat" -> Envoyer vers ->
+     Bureau (creer un raccourci).
+  2. Touche Windows + R, tapez :   shell:startup   puis Entree.
+     (Cela ouvre le dossier "Demarrage".)
+  3. Deplacez le raccourci du Bureau dans ce dossier "Demarrage".
+  -> A chaque ouverture de session Windows, le robot se lance seul.
+
+  Pour arreter : fermez la fenetre noire du robot.
+
+------------------------------------------------------------------
+OPTION B : a une heure precise (Planificateur de taches Windows)
+------------------------------------------------------------------
+  1. Menu Demarrer -> tapez "Planificateur de taches" -> ouvrir.
+  2. A droite : "Creer une tache..." (pas "tache de base").
+  3. Onglet General :
+       - Nom : Robot NPS Oneteam
+       - COCHER "N'executer que si l'utilisateur est connecte"
+         (indispensable : l'envoi a besoin du bureau visible).
+  4. Onglet Declencheurs -> Nouveau :
+       - "A l'ouverture de session" (de votre compte),
+         OU "Selon un calendrier" -> Quotidien a 07:45.
+  5. Onglet Actions -> Nouveau :
+       - Action : Demarrer un programme.
+       - Programme/script :  lancer_nps.bat
+       - Commencer dans :  C:\Users\aelai002\Desktop\nps_oneteam
+  6. Onglet Conditions :
+       - DECOCHER "N'executer que si l'ordinateur est sur secteur"
+         (utile si portable).
+  7. Onglet Parametres :
+       - DECOCHER "Arreter la tache si elle s'execute plus de ...".
+  8. OK. (Un mot de passe Windows peut etre demande.)
+
+------------------------------------------------------------------
+VERIFIER / ARRETER
+------------------------------------------------------------------
+  - La fenetre noire affiche chaque envoi ("Capture envoyee dans
+    Oneteam (NPS Daily)").
+  - Le detail complet est aussi dans :  reports\... et nps_bot.log
+  - Pour arreter : fermez la fenetre noire, ou Ctrl+C dedans.
+
+------------------------------------------------------------------
+SI L'ENVOI NE PART QU'AVEC LE BOUTON (avion bleu)
+------------------------------------------------------------------
+  Dans lancer_nps.bat, remplacez la ligne :
+       py nps_bot.py --run
+  par :
+       py nps_bot.py --run --send-button
