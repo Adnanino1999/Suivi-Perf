@@ -174,6 +174,10 @@ class Config:
     oneteam_paste_wait: float = 3.5
     # Valider en cliquant le bouton d'envoi plutot qu'avec la touche Entree.
     oneteam_click_send_button: bool = False
+    # Apres l'envoi, remettre la souris ou elle etait + rendre le focus a la
+    # fenetre qui etait active : moins d'interruption quand on travaille.
+    oneteam_restore_mouse: bool = True
+    oneteam_restore_focus: bool = True
 
     def __post_init__(self) -> None:
         Path(self.out_dir).mkdir(parents=True, exist_ok=True)
@@ -3018,29 +3022,53 @@ def send_to_oneteam(images: list[Path], caption: str) -> None:
     try:
         import pyautogui  # type: ignore
         pyautogui.FAILSAFE = True
-        w = _oneteam_window()
-        if w is None:
-            log.warning("Fenetre Oneteam non trouvee -> collage manuel requis.")
-            _notify("NPS Daily",
-                    "Fenetre Oneteam introuvable. Collez manuellement (Ctrl+V).")
-            return
-        _activate_window(w)
-        time.sleep(CFG.oneteam_focus_pause)
-        w = _oneteam_window() or w
 
-        sent = 0
-        for idx, img in enumerate(images):
-            if not copy_image_to_clipboard(img):
-                log.warning("Image %s non copiee -> ignoree.", img)
-                continue
-            if not _paste_one_image(pyautogui, w):
-                # mode test (pas de validation) : on s'arrete apres le collage.
+        # On memorise la position de la souris et la fenetre active AVANT
+        # l'envoi, pour tout remettre en place apres (moins d'interruption
+        # quand on travaille pendant que le robot poste).
+        try:
+            saved_mouse = pyautogui.position()
+        except Exception:  # noqa: BLE001
+            saved_mouse = None
+        prev_win = _active_foreground_window()
+
+        try:
+            w = _oneteam_window()
+            if w is None:
+                log.warning("Fenetre Oneteam non trouvee -> collage manuel requis.")
+                _notify("NPS Daily",
+                        "Fenetre Oneteam introuvable. Collez manuellement (Ctrl+V).")
                 return
-            sent += 1
-            if idx < len(images) - 1:
-                time.sleep(1.2)   # laisser le message precedent partir
-        log.info("%d capture(s) envoyee(s) dans Oneteam (%s).",
-                 sent, CFG.oneteam_channel)
+            _activate_window(w)
+            time.sleep(CFG.oneteam_focus_pause)
+            w = _oneteam_window() or w
+
+            sent = 0
+            for idx, img in enumerate(images):
+                if not copy_image_to_clipboard(img):
+                    log.warning("Image %s non copiee -> ignoree.", img)
+                    continue
+                if not _paste_one_image(pyautogui, w):
+                    # mode test (pas de validation) : stop apres le collage.
+                    return
+                sent += 1
+                if idx < len(images) - 1:
+                    time.sleep(1.2)   # laisser le message precedent partir
+            log.info("%d capture(s) envoyee(s) dans Oneteam (%s).",
+                     sent, CFG.oneteam_channel)
+        finally:
+            # On rend la main a l'utilisateur : fenetre precedente au premier
+            # plan + curseur a sa place d'origine.
+            if CFG.oneteam_restore_focus and prev_win is not None:
+                try:
+                    _activate_window(prev_win)
+                except Exception:  # noqa: BLE001
+                    pass
+            if CFG.oneteam_restore_mouse and saved_mouse is not None:
+                try:
+                    pyautogui.moveTo(saved_mouse[0], saved_mouse[1], duration=0)
+                except Exception:  # noqa: BLE001
+                    pass
     except Exception as e:  # noqa: BLE001
         log.warning("Envoi auto Oneteam echoue (%s) -> collage manuel.", e)
         _notify("NPS Daily",
@@ -3076,6 +3104,18 @@ def _paste_one_image(pyautogui, w) -> bool:
         pyautogui.press("enter")
     time.sleep(0.6)
     return True
+
+
+def _active_foreground_window():
+    """Renvoie la fenetre actuellement au premier plan (ou None).
+
+    Sert a rendre le focus a l'utilisateur apres l'envoi dans Oneteam.
+    """
+    try:
+        import pygetwindow as gw  # type: ignore
+        return gw.getActiveWindow()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _oneteam_window():
