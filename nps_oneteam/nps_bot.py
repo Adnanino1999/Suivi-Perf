@@ -3170,7 +3170,8 @@ def main_loop() -> None:
     dash = QualtricsDashboard(CFG)
     dash.start()
     log.info("Scheduler demarre. Rapport matinal a %02d:%02d, "
-             "MAJ horaires %02d:00 -> %02d:00 (Rabat).",
+             "MAJ 1x/heure de %02dh a %02dh (Rabat). "
+             "La 1re MAJ part tout de suite si on est dans la plage.",
              CFG.morning_hour, CFG.morning_minute,
              CFG.hourly_start, CFG.hourly_end)
 
@@ -3193,9 +3194,11 @@ def main_loop() -> None:
                 finally:
                     done_morning_on = today
 
-            # --- MAJ horaire (a chaque heure pleine 08->19) ---
+            # --- MAJ horaire : 1x par heure sur la plage 08->19 ---
+            # On ne se limite PAS aux 5 premieres minutes : ainsi un lancement
+            # en milieu d'heure envoie tout de suite, et une veille/ralenti qui
+            # ferait rater le debut d'heure est rattrape des le reveil.
             if (CFG.hourly_start <= now.hour <= CFG.hourly_end
-                    and now.minute < 5
                     and done_hour_key != (today, now.hour)):
                 try:
                     run_hourly_update(dash)
