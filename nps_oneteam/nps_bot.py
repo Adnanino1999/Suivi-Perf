@@ -161,6 +161,19 @@ class Config:
     # Entree (vous verifiez que l'image est dans le bon canal puis validez
     # vous-meme). Sert au premier test "a blanc" de l'envoi clavier/souris.
     oneteam_send_enter: bool = True
+    # --- Ciblage du clic dans la fenetre Oneteam (EverTeam via Citrix) -----
+    # Positions exprimees en FRACTION de la fenetre (0..1), donc robustes a la
+    # taille. Mesurees sur une fenetre EverTeam ~985x785.
+    # Zone de saisie du message (ou l'on clique avant de coller) :
+    oneteam_input_rel_x: float = 0.50
+    oneteam_input_rel_y: float = 0.84
+    # Bouton d'envoi (l'avion en papier bleu, en bas a droite) :
+    oneteam_send_rel_x: float = 0.93
+    oneteam_send_rel_y: float = 0.90
+    # Citrix est lent : attente apres Ctrl+V pour laisser l'image s'uploader.
+    oneteam_paste_wait: float = 3.5
+    # Valider en cliquant le bouton d'envoi plutot qu'avec la touche Entree.
+    oneteam_click_send_button: bool = False
 
     def __post_init__(self) -> None:
         Path(self.out_dir).mkdir(parents=True, exist_ok=True)
@@ -2978,60 +2991,103 @@ def send_to_oneteam(images: list[Path], caption: str) -> None:
     try:
         import pyautogui  # type: ignore
         pyautogui.FAILSAFE = True
-        focused = _focus_oneteam_window()
-        if not focused:
+        w = _oneteam_window()
+        if w is None:
             log.warning("Fenetre Oneteam non trouvee -> collage manuel requis.")
             _notify("NPS Daily",
                     "Fenetre Oneteam introuvable. Collez manuellement (Ctrl+V).")
             return
+        _activate_window(w)
         time.sleep(CFG.oneteam_focus_pause)
-        # Clic dans la zone de saisie (bas de fenetre) : on approxime au centre-bas.
-        try:
-            import pygetwindow as gw  # type: ignore
-            wins = [w for w in gw.getAllWindows()
-                    if CFG.oneteam_window_title.lower() in (w.title or "").lower()]
-            if wins:
-                w = wins[0]
-                pyautogui.click(w.left + w.width // 2,
-                                w.top + int(w.height * 0.92))
-                time.sleep(0.4)
-        except Exception:
-            pass
+
+        # Re-lire la geometrie apres activation (la fenetre a pu bouger).
+        w = _oneteam_window() or w
+        ix = w.left + int(w.width * CFG.oneteam_input_rel_x)
+        iy = w.top + int(w.height * CFG.oneteam_input_rel_y)
+        log.info("Oneteam fenetre '%s' @ (%d,%d) %dx%d -> clic saisie (%d,%d)",
+                 (w.title or "")[:40], w.left, w.top, w.width, w.height, ix, iy)
+        pyautogui.click(ix, iy)
+        time.sleep(0.6)
+        # Coller l'image, puis laisser Citrix l'uploader (lent).
         pyautogui.hotkey("ctrl", "v")
-        time.sleep(1.4)   # laisser l'upload de l'image se faire
-        if CFG.oneteam_send_enter:
-            pyautogui.press("enter")
-            log.info("Capture envoyee dans Oneteam (%s).", CFG.oneteam_channel)
-        else:
-            log.info("Image collee dans Oneteam (%s) SANS envoi. Verifiez le "
-                     "canal puis appuyez vous-meme sur Entree.",
+        time.sleep(CFG.oneteam_paste_wait)
+
+        if not CFG.oneteam_send_enter and not CFG.oneteam_click_send_button:
+            log.info("Image collee dans Oneteam (%s) SANS envoi (mode test). "
+                     "Verifiez le canal puis validez vous-meme.",
                      CFG.oneteam_channel)
             _notify("NPS Daily",
-                    "Image collee (test). Verifiez le canal puis Entree.")
+                    "Image collee (test). Verifiez le canal puis envoyez.")
+            return
+
+        if CFG.oneteam_click_send_button:
+            sx = w.left + int(w.width * CFG.oneteam_send_rel_x)
+            sy = w.top + int(w.height * CFG.oneteam_send_rel_y)
+            log.info("Clic bouton d'envoi Oneteam (%d,%d).", sx, sy)
+            pyautogui.click(sx, sy)
+        else:
+            pyautogui.press("enter")
+        log.info("Capture envoyee dans Oneteam (%s).", CFG.oneteam_channel)
     except Exception as e:  # noqa: BLE001
         log.warning("Envoi auto Oneteam echoue (%s) -> collage manuel.", e)
         _notify("NPS Daily",
                 "Envoi auto KO. Collez manuellement (Ctrl+V) dans Oneteam.")
 
 
-def _focus_oneteam_window() -> bool:
+def _oneteam_window():
+    """Renvoie la fenetre Oneteam (EverTeam) ou None.
+
+    Essaie plusieurs intitules possibles (EverTeam via Citrix peut titrer la
+    fenetre 'Ever', 'EverTeam', 'Oneteam' ou 'Citrix').
+    """
     try:
         import pygetwindow as gw  # type: ignore
-        wins = [w for w in gw.getAllWindows()
-                if CFG.oneteam_window_title.lower() in (w.title or "").lower()]
-        if not wins:
-            return False
-        w = wins[0]
-        try:
-            if w.isMinimized:
-                w.restore()
-        except Exception:
-            pass
-        w.activate()
-        return True
     except Exception as e:  # noqa: BLE001
-        log.debug("focus Oneteam: %s", e)
-        return False
+        log.debug("pygetwindow indisponible: %s", e)
+        return None
+    titles = [CFG.oneteam_window_title, "EverTeam", "Ever", "Oneteam",
+              "One Team", "Citrix"]
+    try:
+        allw = gw.getAllWindows()
+    except Exception:
+        return None
+    for t in titles:
+        tl = t.lower()
+        for w in allw:
+            title = (w.title or "")
+            if tl in title.lower() and w.width > 300 and w.height > 300:
+                return w
+    return None
+
+
+def _activate_window(w) -> None:
+    try:
+        if getattr(w, "isMinimized", False):
+            w.restore()
+            time.sleep(0.3)
+    except Exception:
+        pass
+    for fn in ("activate", "maximize"):
+        try:
+            getattr(w, fn)()
+            time.sleep(0.2)
+            break
+        except Exception:
+            continue
+
+
+def _list_windows_diag() -> list[str]:
+    out: list[str] = []
+    try:
+        import pygetwindow as gw  # type: ignore
+        for w in gw.getAllWindows():
+            title = (w.title or "").strip()
+            if not title:
+                continue
+            out.append(f"'{title[:60]}' @({w.left},{w.top}) {w.width}x{w.height}")
+    except Exception as e:  # noqa: BLE001
+        out.append(f"(pygetwindow indisponible: {e})")
+    return out
 
 
 def _notify(title: str, msg: str) -> None:
@@ -3179,6 +3235,12 @@ def main() -> int:
     ap.add_argument("--autosend-dry", action="store_true",
                     help="Test envoi clavier/souris : focalise Oneteam et colle "
                          "l'image mais N'APPUIE PAS sur Entree (vous validez).")
+    ap.add_argument("--send-button", action="store_true",
+                    help="Valide en cliquant le bouton d'envoi (avion bleu) "
+                         "au lieu de la touche Entree.")
+    ap.add_argument("--inspect-oneteam", action="store_true",
+                    help="Liste les fenetres ouvertes (pour calibrer le ciblage "
+                         "de la fenetre EverTeam/Oneteam).")
     args = ap.parse_args()
 
     if args.no_autosend:
@@ -3186,6 +3248,24 @@ def main() -> int:
     if args.autosend_dry:
         CFG.oneteam_autosend = True
         CFG.oneteam_send_enter = False
+    if args.send_button:
+        CFG.oneteam_autosend = True
+        CFG.oneteam_send_enter = False
+        CFG.oneteam_click_send_button = True
+
+    if args.inspect_oneteam:
+        log.info("=== FENETRES OUVERTES ===")
+        for line in _list_windows_diag():
+            log.info("  %s", line)
+        win = _oneteam_window()
+        if win is not None:
+            log.info("Fenetre Oneteam retenue : '%s' @(%d,%d) %dx%d",
+                     (win.title or "")[:50], win.left, win.top,
+                     win.width, win.height)
+        else:
+            log.warning("Aucune fenetre Oneteam reconnue (ajustez "
+                        "oneteam_window_title).")
+        return 0
 
     if not (args.run or args.once_hourly or args.once_morning or args.inspect
             or args.inspect_date or args.inspect_filters):
