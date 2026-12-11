@@ -533,97 +533,146 @@ class QualtricsDashboard:
         filtres enregistres. On ouvre ce menu puis on clique l'entree `name`.
         """
         log.info("Filtre enregistre -> %s", name)
-        self._ensure_filters_visible()
         for attempt in range(3):
+            # Nettoyer tout overlay laisse par un snapshot precedent (popover
+            # Date, modale 'registre complet' des commentaires) : sinon le
+            # combobox 'Filtres' ne se rouvre pas aux appels suivants.
+            self._dismiss_overlays()
+            self._ensure_filters_visible()
             if not self._open_filters_menu():
                 log.debug("Menu 'Filtres' non ouvert (essai %d).", attempt + 1)
-                time.sleep(0.8)
+                time.sleep(0.6)
                 continue
             if self._click_saved_filter_entry(name):
                 self._wait_settle()
                 return
-            # Entree non cliquee : on referme et on reessaie.
             try:
                 self.page.keyboard.press("Escape")
             except Exception:
                 pass
-            time.sleep(0.6)
+            time.sleep(0.5)
         log.warning("Filtre enregistre '%s' : application incertaine.", name)
         self._wait_settle()
 
-    def _open_filters_menu(self) -> bool:
-        """Clique le bouton 'Filtres' et attend l'apparition du menu deroulant
-        (reconnaissable a ses entrees 'Enregistrer sous...' / 'Gerer les
-        filtres enregistres')."""
-        cands = []
+    def _dismiss_overlays(self) -> None:
+        """Ferme les popovers/modales residuels et remonte en haut de page."""
+        # Bouton 'Cloturer' d'une modale 'registre complet' encore ouverte.
         try:
-            cands.append(self.page.get_by_role(
-                "button", name=re.compile(r"^\s*Filtres", re.I)))
+            btn = self.page.get_by_text("Clôturer", exact=False).first
+            if btn.is_visible(timeout=400):
+                btn.click(timeout=1500)
+                time.sleep(0.3)
         except Exception:
             pass
-        try:
-            cands.append(self.page.locator("button, [role='button']")
-                         .filter(has_text=re.compile(r"^\s*Filtres\s*$", re.I)))
-        except Exception:
-            pass
-        try:
-            cands.append(self.page.get_by_text("Filtres", exact=True))
-        except Exception:
-            pass
-        for loc in cands:
+        for _ in range(2):
             try:
+                self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            time.sleep(0.2)
+        try:
+            self.page.evaluate("window.scrollTo(0,0)")
+        except Exception:
+            pass
+        time.sleep(0.3)
+
+    def _open_filters_menu(self) -> bool:
+        """Ouvre le menu des filtres enregistres.
+
+        Structure confirmee (dump) : bouton <button role='combobox'
+        aria-label='Filtres'> (aussi span.saved-filters-dropdown-btn) qui
+        ouvre un listbox d'options (Wave 1/2/3, NPS - Rabat...).
+        """
+        cands = [
+            lambda: self.page.locator("button[role='combobox'][aria-label='Filtres']"),
+            lambda: self.page.locator(".saved-filters-dropdown-btn"),
+            lambda: self.page.locator(".styles__savedFiltersDropdownUnopened___02xVQ,"
+                                      " [class*='savedFiltersDropdown']"),
+            lambda: self.page.get_by_role("combobox", name=re.compile(r"^\s*Filtres\s*$", re.I)),
+        ]
+        for getter in cands:
+            try:
+                loc = getter()
                 n = loc.count()
             except Exception:
                 continue
-            for i in range(min(n, 5)):
+            for i in range(min(n, 4)):
                 try:
                     el = loc.nth(i)
-                    el.scroll_into_view_if_needed(timeout=2000)
-                    el.click(timeout=2500)
-                    if self._filters_menu_open(timeout_ms=2500):
+                    el.scroll_into_view_if_needed(timeout=1500)
+                    el.click(timeout=2000)
+                    if self._filters_menu_open(timeout_ms=2000):
                         return True
                 except Exception:
                     continue
+        # Repli JS : clic direct sur le controle du combobox 'Filtres'.
+        try:
+            clicked = self.page.evaluate(
+                r"""() => {
+                  const sels=["button[role=combobox][aria-label=Filtres]",
+                              ".saved-filters-dropdown-btn",
+                              "[class*=savedFiltersDropdown]"];
+                  for (const s of sels){
+                    const el=document.querySelector(s);
+                    if(el){ el.click(); return true; }
+                  }
+                  return false;
+                }""")
+            if clicked and self._filters_menu_open(timeout_ms=2000):
+                return True
+        except Exception:
+            pass
         return False
 
     def _filters_menu_open(self, timeout_ms: int = 1500) -> bool:
-        markers = ["Enregistrer sous", "Gérer les filtres", "Gerer les filtres"]
+        """Menu ouvert ? Marqueur fiable = des options du listbox visibles
+        (Wave 1/2/3 / NPS - Rabat), avec repli sur 'Enregistrer sous...'."""
         deadline = time.time() + timeout_ms / 1000.0
         while time.time() < deadline:
-            for lbl in markers:
+            try:
+                if self.page.locator("[role='option']").filter(
+                        has_text=re.compile(r"^\s*(Wave \d|NPS - Rabat)\s*$")
+                        ).first.is_visible(timeout=200):
+                    return True
+            except Exception:
+                pass
+            for lbl in ("Enregistrer sous", "Gérer les filtres", "Gerer les filtres"):
                 try:
-                    loc = self.page.get_by_text(lbl, exact=False).first
-                    if loc.is_visible(timeout=250):
+                    if self.page.get_by_text(lbl, exact=False).first.is_visible(timeout=150):
                         return True
                 except Exception:
                     continue
         return False
 
     def _click_saved_filter_entry(self, name: str) -> bool:
-        """Clique l'entree `name` DANS le menu deroulant deja ouvert.
-
-        On evite de confondre avec une pilule de filtre du bandeau en se
-        limitant aux elements cliquables du menu (role=menuitem / option /
-        entree de liste), puis en repli sur un clic texte exact.
-        """
-        scoped = [
-            lambda: self.page.get_by_role("menuitem",
-                                          name=re.compile(rf"^\s*{re.escape(name)}\s*$", re.I)),
-            lambda: self.page.get_by_role("option",
-                                          name=re.compile(rf"^\s*{re.escape(name)}\s*$", re.I)),
-            lambda: self.page.locator("[role='menu'] li, .dropdown-menu li, "
-                                      "ul[role='listbox'] li")
-                        .filter(has_text=re.compile(rf"^\s*{re.escape(name)}\s*$")),
+        """Clique l'entree `name` (div role='option') du listbox ouvert."""
+        rx = re.compile(rf"^\s*{re.escape(name)}\s*$")
+        getters = [
+            lambda: self.page.get_by_role("option", name=name, exact=True),
+            lambda: self.page.locator("[role='option']").filter(has_text=rx),
         ]
-        for getter in scoped:
+        for getter in getters:
             try:
                 loc = getter().first
-                if loc.is_visible(timeout=800):
+                if loc.is_visible(timeout=1000):
+                    loc.scroll_into_view_if_needed(timeout=1200)
                     loc.click(timeout=2500)
                     return True
             except Exception:
                 continue
-        # Repli : clic texte exact (le menu etant ouvert, l'entree est en avant-plan).
+        # Repli JS : clic sur l'option dont le texte == name.
+        try:
+            ok = self.page.evaluate(
+                r"""(nm) => {
+                  const opts=[...document.querySelectorAll("[role=option]")];
+                  const t=opts.find(o=>((o.textContent||'').trim())===nm);
+                  if(t){ t.click(); return true; }
+                  return false;
+                }""", name)
+            if ok:
+                return True
+        except Exception:
+            pass
         if self._click_text(name, exact=True):
             return True
         return self._click_text(name, exact=False)
