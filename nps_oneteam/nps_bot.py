@@ -111,6 +111,11 @@ class Config:
         "Wave 2": "Wave 2",
         "Wave 3": "Wave 3",
     })
+    # Site AGENT a rapporter : la GRANDE jauge melange tous les sites
+    # (RABAT + VRV + WSQ). Le vrai NPS Rabat est la ligne 'RABAT' du tableau
+    # "Indicateurs cles par site". On lit donc le NPS sur cette ligne.
+    site_agent_value: str = "RABAT"
+    prefer_site_nps: bool = True   # True : NPS = ligne site ; repli = jauge
 
     # --- Libelles du menu "Date" ------------------------------------------
     date_label_yesterday: str = "Hier"          # J-1
@@ -981,6 +986,67 @@ class QualtricsDashboard:
         except Exception as e:  # noqa: BLE001
             log.debug("delta NPS: %s", e)
         return None
+
+    def _site_table(self):
+        """Trouve le tableau 'Indicateurs cles par site' (entete 'Site AGENT')."""
+        try:
+            tables = self.page.locator("table")
+            n = tables.count()
+        except Exception:
+            return None
+
+        def head_text(t) -> str:
+            for sel in ("thead", ""):
+                try:
+                    loc = t.locator(sel) if sel else t
+                    return fold(loc.first.inner_text(timeout=900))
+                except Exception:
+                    continue
+            return ""
+
+        for i in range(n):
+            t = tables.nth(i)
+            h = head_text(t)
+            if "site agent" in h and "score nps" in h:
+                return t
+        return None
+
+    def read_site_nps(self, site: str | None = None):
+        """Lit le Score NPS de la ligne <site> du tableau par site.
+
+        La grande jauge NPS melange TOUS les sites (RABAT+VRV+WSQ). Le vrai
+        NPS Rabat = la ligne 'RABAT' du tableau 'Indicateurs cles par site'.
+        Renvoie (nps, participations) ou (None, None) si introuvable.
+        """
+        site = (site or self.cfg.site_agent_value).strip().lower()
+        table = self._site_table()
+        if table is None:
+            return None, None
+        try:
+            table.scroll_into_view_if_needed(timeout=3000)
+        except Exception:
+            pass
+        headers, rows = self._read_one_table(table)
+
+        def col_idx(key: str):
+            for i, h in enumerate(headers):
+                if key in fold(h):
+                    return i
+            return None
+
+        i_nps = col_idx("score nps")
+        i_part = col_idx("participation")
+        for r in rows:
+            if not r:
+                continue
+            label = fold(r[0])
+            if label == site or label.startswith(site):
+                nps = (parse_number(r[i_nps])
+                       if i_nps is not None and i_nps < len(r) else None)
+                part = (parse_number(r[i_part])
+                        if i_part is not None and i_part < len(r) else None)
+                return nps, part
+        return None, None
 
     def render_html_to_png(self, html: str, out_path: Path,
                            selector: str = "#card", width: int = 1500,
@@ -1919,6 +1985,20 @@ class QualtricsDashboard:
                 nps = self.read_global_nps()
                 if nps is not None:
                     break
+        # La grande jauge melange tous les sites (RABAT+VRV+WSQ). On prend le
+        # NPS de la ligne du site cible (RABAT) dans "Indicateurs cles par site".
+        if self.cfg.prefer_site_nps:
+            nps_site, part_site = self.read_site_nps()
+            if nps_site is not None:
+                if nps is not None and abs(nps_site - nps) >= 1:
+                    log.info("NPS jauge (tous sites)=%s -> remplace par NPS "
+                             "site %s=%s (participations=%s)",
+                             nps, self.cfg.site_agent_value, nps_site, part_site)
+                nps = nps_site
+            else:
+                log.warning("Ligne site '%s' introuvable dans le tableau par "
+                            "site -> on garde la jauge (%s).",
+                            self.cfg.site_agent_value, nps)
         delta = self.read_nps_delta()
         agents = self.read_agents()
         comments = self.read_comments() if with_comments else []
