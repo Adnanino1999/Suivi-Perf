@@ -178,6 +178,20 @@ class Config:
     # fenetre qui etait active : moins d'interruption quand on travaille.
     oneteam_restore_mouse: bool = True
     oneteam_restore_focus: bool = True
+    # Fiabilite : maximiser la fenetre Oneteam avant l'envoi -> geometrie
+    # constante, donc le clic sur la zone de saisie atterrit toujours au bon
+    # endroit (sinon un 2e envoi echoue si la fenetre a bouge/retreci entre-temps).
+    oneteam_maximize_before_send: bool = True
+    # Capture d'ecran de diagnostic apres collage et apres envoi (reports\) :
+    # permet de VOIR si l'image est bien arrivee dans le canal en cas d'echec.
+    oneteam_debug_screenshot: bool = True
+    # Titres de fenetres a NE JAMAIS prendre pour Oneteam (ex. la console du
+    # robot s'intitule "Robot NPS - Oneteam ..." et contient donc "Oneteam").
+    oneteam_window_exclude: tuple[str, ...] = (
+        "robot nps", "nps_bot", "python", "cmd.exe", "powershell",
+        "invite de commande", "terminal", "windows powershell",
+        "tableau de bord xm", "qualtrics",
+    )
 
     def __post_init__(self) -> None:
         Path(self.out_dir).mkdir(parents=True, exist_ok=True)
@@ -3244,12 +3258,17 @@ def _paste_one_image(pyautogui, w) -> bool:
     Renvoie True si l'image a ete envoyee ; False en mode test (collage sans
     validation) pour signaler qu'il faut s'arreter la.
     """
+    # Relire la fenetre (geometrie fraiche apres maximisation).
+    w = _oneteam_window() or w
     ix = w.left + int(w.width * CFG.oneteam_input_rel_x)
     iy = w.top + int(w.height * CFG.oneteam_input_rel_y)
+    log.info("Oneteam : fenetre @(%d,%d) %dx%d -> clic saisie @(%d,%d)",
+             w.left, w.top, w.width, w.height, ix, iy)
     pyautogui.click(ix, iy)
     time.sleep(0.6)
     pyautogui.hotkey("ctrl", "v")
-    time.sleep(CFG.oneteam_paste_wait)   # Citrix : laisser l'upload se faire
+    time.sleep(CFG.oneteam_paste_wait)   # laisser l'apercu/upload se faire
+    _oneteam_debug_shot(pyautogui, "apres_collage")
 
     if not CFG.oneteam_send_enter and not CFG.oneteam_click_send_button:
         log.info("Image collee dans Oneteam (%s) SANS envoi (mode test). "
@@ -3265,8 +3284,22 @@ def _paste_one_image(pyautogui, w) -> bool:
         pyautogui.click(sx, sy)
     else:
         pyautogui.press("enter")
-    time.sleep(0.6)
+    time.sleep(1.0)
+    _oneteam_debug_shot(pyautogui, "apres_envoi")
     return True
+
+
+def _oneteam_debug_shot(pyautogui, tag: str) -> None:
+    """Enregistre une capture d'ecran de diagnostic dans reports\\ ."""
+    if not CFG.oneteam_debug_screenshot:
+        return
+    try:
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        p = Path(CFG.out_dir) / f"oneteam_{tag}_{ts}.png"
+        pyautogui.screenshot(str(p))
+        log.info("Capture diagnostic Oneteam : %s", p)
+    except Exception as e:  # noqa: BLE001
+        log.debug("Capture diagnostic Oneteam echouee: %s", e)
 
 
 def _active_foreground_window():
@@ -3292,35 +3325,55 @@ def _oneteam_window():
     except Exception as e:  # noqa: BLE001
         log.debug("pygetwindow indisponible: %s", e)
         return None
-    titles = [CFG.oneteam_window_title, "EverTeam", "Ever", "Oneteam",
-              "One Team", "Citrix"]
     try:
         allw = gw.getAllWindows()
     except Exception:
         return None
-    for t in titles:
-        tl = t.lower()
+
+    excl = tuple(x.lower() for x in CFG.oneteam_window_exclude)
+
+    def _ok(w) -> bool:
+        title = (w.title or "").lower()
+        if not title or w.width <= 300 or w.height <= 300:
+            return False
+        return not any(x in title for x in excl)   # jamais la console du robot
+
+    # Priorite : titres forts (EverTeam) d'abord, generiques ensuite.
+    titles = ["everteam", "ever team", CFG.oneteam_window_title.lower(),
+              "ever", "oneteam", "one team", "citrix"]
+    for tl in titles:
         for w in allw:
-            title = (w.title or "")
-            if tl in title.lower() and w.width > 300 and w.height > 300:
+            if tl in (w.title or "").lower() and _ok(w):
                 return w
     return None
 
 
 def _activate_window(w) -> None:
+    """Met la fenetre au premier plan, et la maximise pour une geometrie stable.
+
+    (Le clic sur la zone de saisie est calcule en fraction de la fenetre : si
+    la geometrie varie d'un envoi a l'autre, le clic rate. On maximise donc.)
+    """
     try:
         if getattr(w, "isMinimized", False):
             w.restore()
             time.sleep(0.3)
     except Exception:
         pass
-    for fn in ("activate", "maximize"):
+    if CFG.oneteam_maximize_before_send:
         try:
-            getattr(w, fn)()
-            time.sleep(0.2)
+            w.maximize()
+            time.sleep(0.3)
+        except Exception:
+            pass
+    # Activation (focus). Deux tentatives : certaines versions throttlent.
+    for _ in range(2):
+        try:
+            w.activate()
+            time.sleep(0.25)
             break
         except Exception:
-            continue
+            time.sleep(0.2)
 
 
 def _list_windows_diag() -> list[str]:
