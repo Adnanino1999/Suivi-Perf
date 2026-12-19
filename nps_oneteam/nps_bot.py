@@ -2269,6 +2269,169 @@ class QualtricsDashboard:
         except Exception as e:  # noqa: BLE001
             log.warning("Ecriture filters_dump echouee: %s", e)
 
+    def inspect_site(self) -> None:
+        """Diagnostic cible du filtre 'Site AGENT' (doit rester = RABAT).
+
+        1) applique le filtre enregistre global (etat normal du script),
+        2) lit la grande jauge NPS (ce que le script voit),
+        3) liste les 'pilules' de filtres (Touchpoint, Date, Site AGENT...),
+        4) ouvre la pilule 'Site AGENT' et dumpe ses options + l'etat coche,
+        pour fiabiliser un verrouillage Site AGENT = RABAT.
+
+        Produit reports/site_dump.txt (+ captures site_pill_*.png).
+        """
+        log.info("=== INSPECTION FILTRE 'Site AGENT' ===")
+        self.reveal_widgets()
+        lines: list[str] = [f"URL: {self.page.url}", ""]
+
+        # --- 1) etat normal du script : on applique le filtre global ---------
+        try:
+            self.select_saved_filter(self.cfg.saved_filter_global)
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"select_saved_filter ERREUR: {e}")
+        self._wait_settle()
+
+        # --- 2) valeur NPS vue par le script apres ce filtre -----------------
+        try:
+            nps = self.read_global_nps()
+            lines.append(f"NPS GLOBAL lu apres '{self.cfg.saved_filter_global}' : {nps}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"read_global_nps ERREUR: {e}")
+        lines.append("")
+
+        # --- 3) pilules de filtres (barre de filtres de la page) -------------
+        lines.append("--- PILULES DE FILTRES (barre) ---")
+        js_pills = r"""() => {
+          const out=[];
+          document.querySelectorAll('button,[role=button],[role=combobox],a,div,span')
+            .forEach(e=>{
+              const t=(e.textContent||'').replace(/\s+/g,' ').trim();
+              if(!t || t.length>60) return;
+              const r=e.getBoundingClientRect();
+              if(r.width<=0||r.height<=0) return;
+              // on vise la barre de filtres : les pilules sont hautes dans la page
+              if(r.top>420) return;
+              out.push({tag:e.tagName.toLowerCase(),
+                role:e.getAttribute('role')||'',
+                txt:t.slice(0,60),
+                aria:e.getAttribute('aria-label')||'',
+                cls:(e.getAttribute('class')||'').slice(0,90),
+                top:Math.round(r.top), left:Math.round(r.left)});
+            });
+          const seen=new Set(), res=[];
+          for(const o of out){const k=o.tag+'|'+o.txt+'|'+o.left;
+            if(!seen.has(k)){seen.add(k);res.push(o);}}
+          return res.slice(0,60);
+        }"""
+        try:
+            for o in self.page.evaluate(js_pills):
+                lines.append(
+                    f"  <{o['tag']}> role={o['role']!r} @({o['left']},{o['top']}) "
+                    f"txt={o['txt']!r} aria={o['aria']!r} cls={o['cls']!r}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"pills dump ERREUR: {e}")
+
+        try:
+            self.page.screenshot(
+                path=str(Path(CFG.out_dir) / "site_pill_closed.png"))
+        except Exception:
+            pass
+
+        # --- 4) ouverture de la pilule 'Site AGENT' --------------------------
+        lines.append("\n--- OUVERTURE DE LA PILULE 'Site AGENT' ---")
+        opened = False
+        for getter in (
+            lambda: self.page.get_by_role(
+                "button", name=re.compile(r"Site\s*AGENT", re.I)),
+            lambda: self.page.locator(
+                "button, [role=button], [role=combobox]").filter(
+                has_text=re.compile(r"Site\s*AGENT", re.I)),
+            lambda: self.page.get_by_text(
+                re.compile(r"Site\s*AGENT", re.I)),
+        ):
+            try:
+                loc = getter().first
+                loc.scroll_into_view_if_needed(timeout=1500)
+                loc.click(timeout=2500)
+                time.sleep(1.0)
+                opened = True
+                break
+            except Exception:
+                continue
+        lines.append(f"pilule 'Site AGENT' cliquee = {opened}")
+
+        # --- 5) options du menu deroulant (RABAT / WSQ / Tout...) ------------
+        lines.append("\n--- OPTIONS DU MENU 'Site AGENT' ---")
+        js_opts = r"""() => {
+          const out=[];
+          const nodes=document.querySelectorAll(
+            "[role=option],[role=menuitemcheckbox],[role=checkbox],li,label");
+          nodes.forEach(e=>{
+            const t=(e.textContent||'').replace(/\s+/g,' ').trim();
+            if(!t || t.length>40) return;
+            const r=e.getBoundingClientRect();
+            if(r.width<=0||r.height<=0) return;
+            const inp=e.querySelector('input[type=checkbox]');
+            out.push({tag:e.tagName.toLowerCase(),
+              role:e.getAttribute('role')||'',
+              txt:t.slice(0,40),
+              sel:e.getAttribute('aria-selected')||'',
+              chk:e.getAttribute('aria-checked')||
+                  (inp?(inp.checked?'input:true':'input:false'):''),
+              cls:(e.getAttribute('class')||'').slice(0,90)});
+          });
+          const seen=new Set(), res=[];
+          for(const o of out){const k=o.tag+'|'+o.txt;
+            if(!seen.has(k)){seen.add(k);res.push(o);}}
+          return res.slice(0,60);
+        }"""
+        try:
+            opts = self.page.evaluate(js_opts)
+            lines.append(f"Options detectees ({len(opts)}):")
+            for o in opts:
+                lines.append(
+                    f"  <{o['tag']}> role={o['role']!r} sel={o['sel']!r} "
+                    f"chk={o['chk']!r} txt={o['txt']!r} cls={o['cls']!r}")
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"options dump ERREUR: {e}")
+
+        # --- 6) HTML du conteneur (ancre sur 'RABAT') -----------------------
+        js_html = r"""() => {
+          function up(el,k){let c=el;for(let i=0;i<k&&c;i++)c=c.parentElement;return c;}
+          let anchor=null;
+          for(const n of document.querySelectorAll('*')){
+            if(n.children.length) continue;
+            if(/^\s*RABAT\s*$/i.test(n.textContent||'')){anchor=n;break;}
+          }
+          if(!anchor) return {err:"ancre 'RABAT' introuvable (menu ferme ?)"};
+          const box=up(anchor,6);
+          let html=box.outerHTML||'';
+          if(html.length>12000) html=html.slice(0,12000)+'\n...[TRONQUE]';
+          return {html};
+        }"""
+        try:
+            d = self.page.evaluate(js_html)
+            if d.get("err"):
+                lines.append("\nHTML MENU: " + d["err"])
+            else:
+                lines.append("\n>>> HTML MENU 'Site AGENT' :\n" + d["html"])
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"html menu dump ERREUR: {e}")
+        try:
+            self.page.screenshot(
+                path=str(Path(CFG.out_dir) / "site_pill_open.png"))
+        except Exception:
+            pass
+
+        out = Path(CFG.out_dir) / "site_dump.txt"
+        try:
+            out.write_text("\n".join(lines), encoding="utf-8")
+            log.info(">>> Diagnostic Site AGENT ecrit : %s", out)
+            log.info(">>> Captures : site_pill_closed.png / "
+                     "site_pill_open.png (dossier reports\\)")
+        except Exception as e:  # noqa: BLE001
+            log.warning("Ecriture site_dump echouee: %s", e)
+
 
 # ===========================================================================
 #  MAQUETTE EXCEL + EXPORT IMAGE
@@ -3317,6 +3480,8 @@ def main() -> int:
     ap.add_argument("--inspect-filters", action="store_true",
                     help="Diagnostic cible du menu 'Filtres' (dump des entrees "
                          "Wave 1/2/3 / NPS - Rabat).")
+    ap.add_argument("--inspect-site", action="store_true",
+                    help="Diagnostic cible du filtre 'Site AGENT' (verrou RABAT).")
     ap.add_argument("--no-autosend", action="store_true",
                     help="N'envoie pas auto dans Oneteam (copie presse-papier).")
     ap.add_argument("--autosend-dry", action="store_true",
@@ -3355,7 +3520,7 @@ def main() -> int:
         return 0
 
     if not (args.run or args.once_hourly or args.once_morning or args.inspect
-            or args.inspect_date or args.inspect_filters):
+            or args.inspect_date or args.inspect_filters or args.inspect_site):
         ap.print_help()
         return 0
 
@@ -3373,12 +3538,15 @@ def main() -> int:
             dash.inspect_date()
         if args.inspect_filters:
             dash.inspect_filters()
+        if args.inspect_site:
+            dash.inspect_site()
         if args.once_morning:
             run_morning_report(dash)
         if args.once_hourly:
             run_hourly_update(dash)
     finally:
-        if args.inspect or args.inspect_date or args.inspect_filters:
+        if (args.inspect or args.inspect_date or args.inspect_filters
+                or args.inspect_site):
             input("\n[INSPECTION] Verifiez la fenetre puis Entree pour fermer...")
         dash.stop()
     return 0
